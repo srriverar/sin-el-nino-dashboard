@@ -1,0 +1,50 @@
+[
+  {
+    "Fecha": "2026-08-25",
+    "CodigoAreaOperativa": "Are0065",
+    "NombreAreaOperativa": "Area Venezuela",
+    "FechaEjecucion": "2026-08-26"
+  },
+  {
+    "Fecha": "2026-08-25",
+    "CodigoAreaOperativa": "Are0056",
+    "NombreAreaOperativa": "Area Oriental",
+    "FechaEjecucion": "2026-08-26"
+  },
+  {
+    "Fecha": "2026-08-25",
+    "CodigoAreaOperativa": "Are0064",
+    "NombreAreaOperativa": "Area Ecuador",
+    "FechaEjecucion": "2026-08-26"
+  },
+  {
+    "Fecha": "2026-08-25",
+    "CodigoAreaOperativa": "Are0127",
+    "NombreAreaOperativa": "Area Caribe",
+    "FechaEjecucion": "2026-08-26"
+  },
+  {
+    "Fecha": "2026-08-25",
+    "CodigoAreaOperativa": "Are0012",
+    "NombreAreaOperativa": "Area Nordeste",
+    "FechaEjecucion": "2026-08-26"
+  },
+  {
+    "Fecha": "2026-08-25",
+    "CodigoAreaOperativa": "Are0002",
+    "NombreAreaOperativa": "Area Antioquia",
+    "FechaEjecucion": "2026-08-26"
+  },
+  {
+    "Fecha": "2026-08-25",
+    "CodigoAreaOperativa": "Are0010",
+    "NombreAreaOperativa": "Area SIN",
+    "FechaEjecucion": "2026-08-26"
+  },
+  {
+    "Fecha": "2026-08-25",
+    "CodigoAreaOperativa": "Are0128",
+    "NombreAreaOperativa": "Area Suroccidental",
+    "FechaEjecucion": "2026-08-26"
+  }
+]

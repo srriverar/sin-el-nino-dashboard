@@ -1,0 +1,21 @@
+# datos crudos y derivados: no se versionan, la app los regenera
+data/raw/*.csv
+data/processed/*.csv
+data/processed/figuras_app/
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+# la referencia mensual SI se versiona: es pequena y deja arrancar sin red
+!data/reference/*.csv
+# certificados y llaves: nunca subir
+certs/*.pem
+certs/*.key
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+# streamlit y sistema
+.streamlit/secrets.toml
+.DS_Store
+Thumbs.db

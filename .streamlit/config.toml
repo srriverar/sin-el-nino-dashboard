@@ -1,0 +1,9 @@
+[server] 
+maxUploadSize = 50 
+enableXsrfProtection = false 
+ 
+[runner] 
+magicEnabled = false 
+ 
+[browser] 
+gatherUsageStats = false

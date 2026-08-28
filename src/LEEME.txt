@@ -1,0 +1,14 @@
+src/ — carpeta para tus módulos propios (la app no la necesita para funcionar)
+
+app.py es deliberadamente autocontenido (un solo archivo, fácil de publicar en Streamlit Cloud).
+Si prefieres modularizar, los candidatos naturales son:
+
+    src/xm_client.py     -> _sesion, post_xm, descargar_metrica, descargar_ventana, ventana_efectiva
+    src/etl.py            -> wide_to_long, daily_to_long*, preparar_dim_plantas, resumen_diario,
+                             verificar_y_corregir_integridad, construir_hallazgos
+    src/enso.py           -> parse_oni_noaa, clasificar_fase, detectar_eventos_enso,
+                             anadir_fase_operativa, descargar_nino34, tabla_impacto_enso
+    src/figuras.py        -> las 31 funciones fig_* y el registro FIGURES
+    src/temas.py          -> constantes de color/márgenes y _leyenda()
+
+Para probar la modularización sin tocar la UI: python tools\smoke_test.py (usa las mismas funciones).
