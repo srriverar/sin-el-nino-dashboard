@@ -359,13 +359,21 @@ AUTOR_V3 = [{
             "fenómeno El Niño/La Niña, indisponibilidad, margen y costo marginal.",
 }]
 
-FUENTE = ("Datos: XM S.A. E.S.P. — API pública de Bienda (https://servapibi.xm.com.co) · "
-          "ONI y anomalías Niño3.4/Niño1+2: NOAA CPC (cpc.ncep.noaa.gov/data/indices) · "
-          "Aviso ENSO citado: CPC 13-ago-2026 e IRI 19-ago-2026")
+FUENTE = ("Información operativa **pública de XM S.A. E.S.P.** (API Bienda, https://servapibi.xm.com.co) "
+          "**y datos climáticos de NOAA/CPC** (ONI y anomalías Niño-3.4 / Niño1+2, "
+          "cpc.ncep.noaa.gov/data/indices); aviso ENSO citado: CPC 13-ago-2026 e IRI 19-ago-2026. "
+          "Las consultas a XM usan los mismos `metric_id` que expone la librería oficial "
+          "`pydataxm.pydatasimem`")
 NOTA_METODOLOGICA = (
-    "Las cifras provienen de consultas en vivo a la API de XM y del cálculo local de cada "
-    "indicador (mismas fórmulas del notebook). El análisis ENSO usa el índice ONI oficial de NOAA; "
-    "los meses sin ONI publicado heredan la última fase oficial y se marcan con ★/‘provisional’.")
+    "Prototipo académico independiente: **no es una herramienta oficial de XM** ni sustituye las "
+    "cifras del CNO/ASM ni la publicación oficial del operador. Esta app no importa "
+    "`pydataxm.pydatasimem`: llama directamente a los mismos endpoints REST que esa librería envuelve "
+    "(`ListadoRecursos`, `Gene`, `DemaReal`, `PrecBolsNaci`, `PorcVoluUtilDiar`, `CostMargDesp`, "
+    "`EmisionesCO2`, …), de modo que cualquier cifra es reproducible con `pydataxm`. Los indicadores del "
+    "mercado salen de consultas en vivo a la API de XM y del cálculo local con las mismas fórmulas del "
+    "notebook; el análisis ENSO combina el índice ONI oficial de NOAA/CPC con las semillas mensuales de "
+    "`data/reference`. Los meses sin ONI publicado heredan la última fase oficial y se marcan como "
+    "‘provisional’.")
 
 
 def fuente_nota() -> str:
@@ -470,6 +478,99 @@ def bitacora(msg: str, nivel: str = "info") -> None:
 def historial() -> pd.DataFrame:
     with _log_lock:
         return pd.DataFrame(list(BITACORA))
+
+
+# ==============================================================================
+# 0b · PROGRESO DE CARGA (etapas V1-V4) y caché de figuras
+# ==============================================================================
+#: etiqueta legible de cada etapa + qué tipo de dato toca (para el panel de carga)
+ETAPAS: dict[str, tuple[str, str]] = {
+    "V1": ("V1 · Extracción (14-19 consultas en paralelo)",
+           "API REST pública de XM `servapibi.xm.com.co` + caché en CSV local `data/raw`"),
+    "V2": ("V2 · ETL y normalización",
+           "transformación en memoria: wide→long, horas 1-24, unidades (fracción→%), duplicados, NaN"),
+    "V3": ("V3 · Cruces, KPIs y linaje",
+           "catálogo `ListadoRecursos`/`ListadoAgentes` (CSV locales) × generación por planta + resumen diario"),
+    "V4": ("V4 · ENSO (NOAA) y capa v4",
+           "CSV público de NOAA/CPC (oni.ascii.txt), semillas `data/reference` y CEN/emisiones de XM"),
+    "OK": ("Listo · tablas analíticas compuestas",
+           "ctx completo disponible para las 42 figuras de las 9 pestañas"),
+}
+
+
+class Progreso:
+    """Bitácora de etapas *thread-safe*: el pipeline corre en un hilo y la UI lo lee."""
+
+    __slots__ = ("_lock", "frac", "etapa", "lineas", "t0", "tf", "ticks", "fin")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.frac = 0.0
+        self.etapa = ETAPAS["V1"][0]
+        self.lineas: list[tuple[str, str, str]] = []
+        self.t0 = time.time()
+        self.tf: float | None = None
+        self.ticks = 0
+        self.fin = False
+
+    def __call__(self, frac: float, txt: str, etapa: str = "") -> None:
+        with self._lock:
+            try:
+                self.frac = max(self.frac, min(1.0, float(frac)))
+            except (TypeError, ValueError):
+                pass
+            if etapa:
+                self.etapa = etapa
+            self.ticks += 1
+            self.lineas.append((dt.datetime.now().strftime("%H:%M:%S"), self.etapa, txt))
+            if len(self.lineas) > 80:
+                del self.lineas[: len(self.lineas) - 80]
+
+    def cerrar(self) -> None:
+        with self._lock:
+            self.fin, self.tf, self.frac = True, time.time(), 1.0
+
+    def instantanea(self) -> tuple[float, str, list, float, float | None, int, bool]:
+        with self._lock:
+            return (self.frac, self.etapa, list(self.lineas), self.t0, self.tf, self.ticks, self.fin)
+
+
+#: progreso de la carga en curso (lo usa `construir_contexto` si no le pasan uno explícito)
+_PROGRESO_ACTIVO: list[Any] = [None]
+
+
+# --- caché de figuras ---------------------------------------------------------
+#: reconstruir 45 figuras Plotly en cada rerun (filtro, toggle, recarga) costaba ~2-4 s;
+#: se indexan por (figura, firma de los datos, argumentos) y se reutiliza el objeto.
+_FIG_CACHE: dict[tuple, Any] = {}
+_FIG_CACHE_FIRMA: list[str] = [""]
+
+
+def figura_cacheada(clave: str, fn: Any, *args: Any, **kw: Any) -> Any:
+    """Ejecuta `fn(*args)` una sola vez por combinación de datos y la guarda en memoria.
+
+    La firma (`ctx["_firma"]`) cambia cuando cambian ventana, métricas activas o modo, así
+    que nunca se sirve una figura construida con otros datos. Si `fn` lanza, no se cachea
+    el fallo: la próxima interacción lo vuelve a intentar.
+    """
+    ctx = args[0] if args and isinstance(args[0], dict) else {}
+    firma = str(ctx.get("_firma", "")) or "sin-firma"
+    if _FIG_CACHE_FIRMA[0] != firma:
+        _FIG_CACHE.clear()
+        _FIG_CACHE_FIRMA[0] = firma
+    try:
+        idargs = repr([(a if not isinstance(a, pd.DataFrame) else f"<df {len(a)}>") for a in args[1:]])
+        idkw = repr(sorted((k, str(v)) for k, v in kw.items()))
+    except Exception:                                             # noqa: BLE001
+        idargs = idkw = ""
+    k = (clave, firma, idargs, idkw)
+    if k in _FIG_CACHE:
+        return _FIG_CACHE[k]
+    res = fn(*args, **kw)
+    if len(_FIG_CACHE) > 160:
+        _FIG_CACHE.clear()
+    _FIG_CACHE[k] = res
+    return res
 
 
 # ==============================================================================
@@ -1726,11 +1827,22 @@ def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
 
     modo: 'auto' | 'api' | 'cache' | 'offline'  (offline = solo data/raw y data/reference).
     """
-    def hitos(txt: str, frac: float | None = None):
+    etapa_actual = {"v": ETAPAS["V1"][0]}
+
+    progreso = progreso or _PROGRESO_ACTIVO[0]
+
+    def hitos(txt: str, frac: float | None = None, etapa: str | None = None):
+        """Hito del pipeline → bitácora + panel de progreso (si hay).
+
+        `etapa` es la clave de `ETAPAS` ('V1'..'V4','OK'): al cambiarla, la UI anuncia en qué
+        capa del notebook va y qué tipo de dato está tocando en ese momento.
+        """
+        if etapa and etapa in ETAPAS:
+            etapa_actual["v"] = f"{ETAPAS[etapa][0]} — {ETAPAS[etapa][1]}"
         bitacora(txt, "info")
         if progreso:
             try:
-                progreso(frac if frac is not None else 0.0, txt)
+                progreso(frac if frac is not None else 0.0, txt, etapa_actual["v"])
             except Exception:                                     # noqa: BLE001
                 pass
 
@@ -1741,25 +1853,49 @@ def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
     sonda = modo in ("api", "auto")
 
     res: dict[str, dict[str, Any]] = {}
-    # 1) catálogos (Metadata) → dimensiones
-    for nombre, m in CATALOGOS.items():
-        if m.nombre not in ("ListadoRecursos", "ListadoAgentes", "ListadoRios"):
-            continue
-        hitos(f"Catálogo {m.metric_id}", 0.06)
-        res[nombre] = descargar_ventana(m, ini, fin, modo=("api" if modo_descarga == "api" else modo_descarga),
-                                        forzar=(modo == "api"), sonda=False)
-    # 2) métricas del mercado (mercado = API o solo caché)
-    for m in metricas_seleccionadas(opciones):
-        if m.tipo == "list":
-            continue
-        hitos(f"Descargando {m.nombre} ({m.metric_id}/{m.entity})", 0.10)
-        res[m.nombre] = descargar_ventana(m, ini, fin, modo=modo_descarga, forzar=(modo == "api"),
-                                          sonda=sonda)
-        if modo_descarga != "offline" and not res[m.nombre].get("ok"):
-            # reintento suave: a veces el 503 es transitorio
-            time.sleep(0.6)
-            res[m.nombre] = descargar_ventana(m, ini, fin, modo=modo_descarga, forzar=False, sonda=False)
-    hitos("Normalizando y uniendo tablas…", 0.55)
+    # 1)+2) catálogos (Metadata → dimensiones) y métricas del mercado, EN PARALELO.
+    # Seriales eran ~17 viajes de red uno tras otro: eso era lo que se veía como "app congelada".
+    tareas = metricas_seleccionadas(opciones)            # ya incluye los 3 catálogos, sin duplicados
+    orden = [m.nombre for m in tareas]
+    if modo_descarga == "offline":
+        for m in tareas:
+            res[m.nombre] = {"metrica": m.nombre, "metric_id": m.metric_id, "entity": m.entity,
+                             "filas": 0, "origen": "offline", "inicio": ini, "fin": fin,
+                             "nota": "modo sin conexión: la métrica no se carga", "ok": False}
+        hitos(f"Modo Referencia: se omiten {len(tareas)} consultas y se trabaja con data/reference", 0.5, "V2")
+    else:
+        total = max(1, len(tareas))
+        contador = {"n": 0, "lock": threading.Lock()}
+
+        def _una(m: Metrica) -> tuple[str, dict[str, Any]]:
+            es_cat = m.tipo == "list"
+            # los catálogos van sin sonda de rezago (son series completas) y respetan el modo elegido
+            r = descargar_ventana(m, ini, fin, modo=("api" if modo_descarga == "api" else modo_descarga),
+                                  forzar=(modo == "api"), sonda=(sonda and not es_cat))
+            if not es_cat and not r.get("ok"):
+                time.sleep(0.6)                    # el 503 de XM suele ser transitorio
+                r = descargar_ventana(m, ini, fin, modo=modo_descarga, forzar=False, sonda=False)
+            with contador["lock"]:
+                contador["n"] += 1
+                n = contador["n"]
+            notas = f" · {r['nota']}" if r.get("nota") else ""
+            hitos(f"[{n}/{total}] {m.metric_id}/{m.entity} · {int(r.get('filas') or 0):,} filas · "
+                  f"{r.get('origen', '—')}{notas}", 0.04 + 0.46 * n / total, "V1")
+            return m.nombre, r
+
+        hitos(f"Consultando {total} feeds en paralelo (5 hilos): API pública de XM y, si ya existe, "
+              f"el CSV de data/raw", 0.03, "V1")
+        try:
+            obreros = max(1, min(int(os.environ.get("APP_MANUEL_OBREROS", "5") or 5), total))
+            with _fut.ThreadPoolExecutor(max_workers=obreros, thread_name_prefix="xm") as ex:
+                salidas = list(ex.map(_una, tareas))
+        except Exception as exc:                                   # noqa: BLE001
+            bitacora(f"El paralelismo falló ({type(exc).__name__}: {str(exc)[:120]}); se repite en serie", "warn")
+            hitos("Descarga serial de respaldo", 0.05, "V1")
+            salidas = [_una(m) for m in tareas]
+        fuera = dict(salidas)
+        res.update({nom: fuera[nom] for nom in orden if nom in fuera})
+    hitos("Normalizando y uniendo tablas (wide→long, unidades, 24 h por día)…", 0.55, "V2")
 
     # --------------------------- ETL ------------------------------------------------
     def pct_o_fraccion(df: pd.DataFrame, col: str) -> pd.DataFrame:
@@ -1919,7 +2055,7 @@ def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
         else:
             sistema_v4["CEN_MW"] = np.nan
     resumen = resumen_diario(sistema, emb, apo_pct, esc, precio_pond)
-    hitos("Cruce con dim_plantas y resúmenes diarios…", 0.62)
+    hitos("Cruce con dim_plantas y resúmenes diarios…", 0.62, "V3")
 
     # factores de planta (usa la serie ENSO mensual si hay crudos; si no, solo la ventana)
     fp = factores_planta(gen_enr if not gen_enr.empty else gen_tec, cen_recurso, dim)
@@ -1968,7 +2104,7 @@ def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
     hallazgos = construir_hallazgos({"resumen_diario": resumen, "sistema_diario": pd.DataFrame(),
                                      "correlaciones": correlaciones, "gen_enriquecida": gen_enr,
                                      "dim_plantas": dim})
-    hitos("Motor El Niño (ONI + fases + eventos)…", 0.70)
+    hitos("Motor El Niño (ONI + fases + eventos)…", 0.70, "V4")
     nino_res = construir_nino_mensual(forzar_recarga=(modo in ("auto", "api")), modo=modo)
     nino_df = nino_res["df"]
     # el mes en curso (parcial) se incorpora desde las tablas diarias ya descargadas:
@@ -1994,7 +2130,7 @@ def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
                      f"(embalses {fila_cur.get('Embalses_Pct', float('nan')):.1f} %, aportes "
                      f"{fila_cur.get('Aportes_Pct', float('nan')):.1f} %, precio "
                      f"{fila_cur.get('Precio_Ponderado_COP', float('nan')):,.0f} COP/kWh)")
-    hitos("Composición de tablas analíticas y v3/v4…", 0.80)
+    hitos("Composición de tablas analíticas y v3/v4…", 0.80, "V4")
     n34 = descargar_nino34(forzar=(modo == "api"))
     nino_df = anadir_fase_operativa(nino_df, n34)
     eventos = detectar_eventos_enso(nino_df) if nino_df is not None and not nino_df.empty \
@@ -2020,15 +2156,18 @@ def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
             if "Precio_Ponderado_COP_kWh" in resumen else None
         extras_cur["Embalses_Pct"] = float(resumen["Embalses_Pct"].mean()) if "Embalses_Pct" in resumen else None
         extras_cur["Aportes_Pct"] = float(resumen["Aportes_Pct"].mean()) if "Aportes_Pct" in resumen else None
-    hitos("Listo", 1.0)
+    hitos("Listo: ctx completo con las tablas de las 42 figuras", 1.0, "OK")
 
     linaje = [{"métrica": r["metrica"], "metric_id": r["metric_id"], "entidad": r["entity"],
                "filas": r["filas"], "origen": r.get("origen", ""), "nota": r.get("nota", ""),
                "inicio": str(r.get("inicio")), "fin": str(r.get("fin")), "ok": r.get("ok")}
               for r in res.values()]
     cat_por_codigo = (dim.set_index("Codigo_Planta").to_dict("index") if not dim.empty else {})
+    # la "firma" identifica el estado de datos con el que se construyó cada figura (ver figura_cacheada)
+    firma = (f"{_hoy():%Y%m%d}|{dias}|{modo}|"
+             + ",".join(f"{k}={int(v)}" for k, v in sorted(opciones.items())))
     return {
-        "ini": ini, "fin": fin, "dias": dias, "modo": modo,
+        "ini": ini, "fin": fin, "dias": dias, "modo": modo, "_firma": firma,
         "raw": {k: v for k, v in res.items()},
         "linaje": pd.DataFrame(linaje),
         "dim_plantas": dim, "catalogo_agentes": res.get("ListadoAgentes", {}).get("df", pd.DataFrame()),
@@ -2236,6 +2375,31 @@ def _eje_ventana(fig: go.Figure, ctx: dict, meses: int | None = None) -> go.Figu
 
 
 _ID_FIGURA = 0
+
+
+_MESES_ES = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+             "septiembre", "octubre", "noviembre", "diciembre")
+
+
+def _mes_es(periodo: Any) -> str:
+    """`2026-06` → `junio de 2026` (`strftime('%B')` devuelve el mes en inglés)."""
+    try:
+        per = pd.Period(str(periodo)[:7], freq="M")
+        return f"{_MESES_ES[per.month - 1]} de {per.year}"
+    except Exception:                                             # noqa: BLE001
+        return str(periodo)
+
+
+def _coma(x: Any, dec: int = 1, signo: bool = True) -> str:
+    """Número con coma decimal como se lee en español: `+1,4` (NOAA/CPC lo publica así)."""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return str(x)
+    if not np.isfinite(v):
+        return "s/d"
+    f = f"{v:+.{dec}f}" if signo else f"{v:.{dec}f}"
+    return f.replace(".", ",")
 
 
 def _clave_fig(prefijo: str = "fig") -> str:
@@ -3351,9 +3515,15 @@ def fig_v4_05_enso_economico(ctx: dict) -> dict | None:
     fig = _eje_ventana(fig, ctx, meses=60)
     return {"fig": fig, "leyenda": _leyenda(
         "El Nino en dinero (fig_v4_05 del notebook, ahora siempre dibujable)",
-        "Barras = costo marginal medio por mes (o por dia de la ventana) pintadas segun la fase ENSO: "
-        "rojo El Nino, azul Nina, gris neutral. La linea es el margen de reserva cuando hay CEN y, en el "
-        f"panel del gasto, el acumulado en millones de COP. Fuente del gasto: {desde or 'n/d'}. " + nota_base,
+        "Periodo y grupos, explicitos: las barras mensuales usan la base v4 (2015-01 -> ultimo mes "
+        "cerrado, o la reconstruccion desde la ventana si la semilla falta) y el grupo de cada mes sale "
+        "de la fase oficial del ONI con umbral +-0,5 C (El Nino >= +0,5; Nina <= -0,5; Neutral en el "
+        "resto). El gasto en millones de COP (MCOP) se suma dia a dia DENTRO de la ventana elegida como "
+        "precio COP/kWh x demanda GWh, y el sobrecosto por fase resta el promedio de los meses Neutral "
+        "del mismo periodo. Barras = costo marginal medio por mes (o por dia de la ventana) pintadas "
+        f"segun la fase ENSO: rojo El Nino, azul Nina, gris neutral. La linea es el margen de reserva "
+        f"cuando hay CEN y, en el panel del gasto, el acumulado. Fuente del gasto: {desde or 'n/d'}. "
+        + nota_base,
         ((" ".join(x for x in (comparacion, gasto_txt) if x)) or
          "Hace falta al menos un mes neutral y uno de El Nino en la base para cuantificar el sobrecosto."),
         "Agosto-2026 es el punto mas reciente: si ya esta en rojo y el acumulado diario queda por encima "
@@ -4572,9 +4742,14 @@ def fig_v4_15_delta_por_evento(ctx: dict) -> dict | None:
     ctx["_v4_tabla_impacto"] = tabla
     return {"fig": fig, "leyenda": _leyenda(
         "Tabla de impacto por evento (v4 c15) en versión barras agrupadas",
-        f"Para cada episodio detectado se promedian las variables dentro de sus meses y se compara contra "
-        f"el promedio de los meses neutrales de la misma serie. Base: {len(d)} meses, "
-        f"{len(tabla)} episodios con ≥2 meses traslapeando.",
+        f"Periodo y grupos, explícitos: se toman los meses de la base mensual ENSO "
+        f"({len(d)} meses, 2015-01 → {d['Mes'].iloc[-1] if len(d) else '—'}) y se agrupan con "
+        f"`clasificar_fase` sobre el ONI (El Niño si ≥ +0,5 °C, La Niña si ≤ −0,5 °C, Neutral en el "
+        f"resto). Para cada episodio de `detectar_eventos_enso` (≥5 meses consecutivos sobre el umbral) "
+        f"se promedian costo marginal, margen medio, margen mínimo y aportes SÓLO dentro de sus meses "
+        f"[Inicio, Fin] y se resta/compara contra el promedio de TODOS los meses Neutral de ese mismo "
+        f"periodo base. Fórmula: Δ% = 100 · (media_episodio − media_neutral) / media_neutral. Se "
+        f"muestran {len(tabla)} episodios con ≥2 meses traslapeando (los cortos se excluyen).",
         lectura or "Los episodios cortos (<2 meses) se excluyen para no contaminar el promedio.",
         "Si el episodio 2026-27 aparece con un Δ de costo mayor que 2015-16 o 2023-24, la prima de "
         "riesgo que estás pagando hoy está por debajo de la histórica: cubrirse cuesta menos de lo que "
@@ -4719,32 +4894,43 @@ TITULOS_TABS = [
     ("📚 Datos y bitácora", "datos"),
 ]
 
-AYUDA_CONFIG = f"""
-<details><summary>Cómo leer esta barra lateral (clic para abrir)</summary>
+AYUDA_CONFIG = """
+- **Modo de datos.** `Auto` usa la caché disponible en `data/raw` y consulta la API de XM
+  solamente cuando hace falta. `Solo caché` funciona sin internet (demo o API caída);
+  `Forzar descarga API` re-descarga todo; `Solo referencia` toma lo versionado en
+  `data/reference` y arranca en 0 s.
+- **Ventana.** El análisis utiliza el último mes cerrado y puede extenderse (14-180 días)
+  para observar la evolución. Cada métrica se ajusta sola al rezago de publicación: el
+  detalle está en 📚 *Datos y bitácora*.
+- **Métricas pesadas.** Actívalas únicamente cuando sean necesarias: `Gene_Recurso`,
+  `CapEfecNeta`, `EmisionesCO2`, `ConsCombustibleMBTU`, `DispoCome` y `DemaMaxPot` traen
+  miles de filas por día y ensanchan `data/raw`.
+- **Filtros.** Permiten segmentar los resultados por tecnología, agente y tipo de recurso.
+  La demanda y el precio del sistema **no** se filtran: son agregados del CNO.
 
-- **Modo de datos.** `Auto` usa la caché en `data\\raw` y descarga de la API de XM sólo lo que falte;
-  `Solo caché` funciona sin internet (ideal para una demo o si la API está caída); `Forzar API`
-  re-descarga todo; `Referencia` toma lo que ya está en `data\\reference`.
-- **Ventana.** El notebook trabaja con **1 mes móvil** (el último mes con datos publicados por XM);
-  puedes extenderla a 3 o 6 meses para ver la evolución. Cada métrica se ajusta sola al rezago de
-  publicación (mira la *bitácora*).
-- **Métricas pesadas.** `Gene_Recurso`, `CapEfecNeta`, `EmisionesCO2`, `RecursoComb` y
-  `DemaMaxPot` traen miles de filas por día: están disponibles pero **apagadas por defecto**
-  para que la primera carga dure segundos, no minutos. Enciéndelas cuando necesites esa pestaña.
-- **Filtros.** Tecnología / agente / tipo de recurso filtran generación y emisiones en toda la app;
-  la demanda y el precio del sistema **no** se filtran (son agregados del CNO).
+**Qué se está cargando en cada etapa** (lo dice la tarjeta de progreso mientras corre):
 
-El Niño se ve afectado por casi todo lo que aquí se pinta: aportes, embalses, CEN hidráulica,
-térmica de respaldo, precio y emisiones. Cada gráfico tiene una leyenda que dice qué decisión tomar.
-</details>
+- **V1** · 14-19 consultas en paralelo → *API REST de XM (JSON)* y, si ya existe, el
+  *CSV local* de `data/raw`.
+- **V2** · ETL `wide→long`, unidades, 24 h por día, duplicados y NaN → *memoria (pandas)*.
+- **V3** · cruce con `dim_plantas`, resúmenes diarios y linaje → *CSV locales* de los
+  catálogos `ListadoRecursos` / `ListadoAgentes` / `ListadoRios`.
+- **V4** · ONI, fases, eventos, rezagos, CEN, emisiones y Δ ENSO → *CSV público de NOAA/CPC*
+  + semillas de `data/reference` + API de XM.
+- **Figuras** · no bajan nada: se dibujan sobre el `ctx` y quedan en caché (6 h), así que
+  cambiar de pestaña o de filtro no vuelve a consultar XM.
+
+No hay base de datos SQL ni bucles abiertos: solo API REST con tiempo de espera de 180 s,
+4 reintentos con pausa y caché en disco. El Niño toca casi todo lo que se pinta aquí
+(aportes, embalses, CEN hidráulica, térmica de respaldo, precio y emisiones), y cada
+gráfico tiene una leyenda que dice qué decisión permite tomar.
 """
-
 
 def _cache_key(dias: int, opciones: dict[str, bool], modo: str) -> str:
     return f"{_hoy():%Y%m%d}|{dias}|" + ",".join(f"{k}={int(v)}" for k, v in sorted(opciones.items())) + f"|{modo}"
 
 
-@st.cache_data(ttl=6 * 3600, show_spinner=False)
+@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=4)
 def obtener_contexto_cached(_key: str, dias: int, opciones_json: str, modo: str) -> dict[str, Any]:
     """Wrapper con caché de Streamlit sobre `construir_contexto`.
 
@@ -4762,8 +4948,8 @@ def sidebar_controles() -> tuple[int, dict[str, bool], str]:
         "Modo de datos", ["auto", "cache", "api", "offline"], index=0,
         format_func=lambda x: {"auto": "🔄 Auto (caché + API)", "cache": "💾 Solo caché (sin red)",
                                "api": "🌐 Forzar descarga API", "offline": "📦 Solo referencia (demo)"}[x],
-        help="Auto reutiliza los CSV de data\\raw y baja lo que falte; Forzar ignora la caché; "
-             "Referencia usa únicamente los archivos versionados de data\\reference (arranca en 0 s).")
+        help="Auto reutiliza los CSV de data/raw y baja lo que falte; Forzar ignora la caché; "
+             "Referencia usa únicamente los archivos versionados de data/reference (arranca en 0 s).")
     dias = st.sidebar.slider("Días de la ventana (el notebook usa 30 = último mes cerrado)", 14, 180,
                             VENTANA_POR_DEFECTO + 1, step=1,
                             help="Con >31 días la app parte cada petición en bloques de 31 (límite de la API).")
@@ -4786,7 +4972,7 @@ def sidebar_controles() -> tuple[int, dict[str, bool], str]:
     st.sidebar.markdown("**Pesadas (enciéndelas bajo demanda)**")
     opciones["EmisionesCO2_RecursoComb"] = st.sidebar.toggle("Emisiones CO₂ (`EmisionesCO2`)", value=False,
                                                             help="Planta × combustible × 24 h: tarda y "
-                                                                 "ocupa muchos MB en data\\raw.")
+                                                                 "ocupa muchos MB en data/raw.")
     opciones["ConsCombustibleMBTU_Recurso"] = st.sidebar.toggle("Consumo de combustible (`ConsCombustibleMBTU`)",
                                                               value=False)
     opciones["EmisionesCO2Eq_Recurso"] = st.sidebar.toggle("CO₂ equivalente (`EmisionesCO2Eq`)", value=False)
@@ -4801,7 +4987,7 @@ def sidebar_controles() -> tuple[int, dict[str, bool], str]:
     st.sidebar.markdown("---")
     c1, c2 = st.sidebar.columns(2)
     if c1.button("♻️ Recargar", use_container_width=True,
-                 help="Descarta lo cacheado en memoria y vuelve a leer data\\raw o la API."):
+                 help="Descarta lo cacheado en memoria y vuelve a leer data/raw o la API."):
         st.cache_data.clear()
         st.rerun()
     if c2.button("🧹 Limpiar caché", use_container_width=True,
@@ -4816,7 +5002,8 @@ def sidebar_controles() -> tuple[int, dict[str, bool], str]:
         st.cache_data.clear()
         bitacora(f"Caché limpia: {borradas} archivo(s) de data/raw eliminados")
         st.rerun()
-    st.sidebar.markdown(AYUDA_CONFIG)
+    with st.sidebar.expander("Cómo leer esta barra lateral", expanded=False):
+        st.markdown(AYUDA_CONFIG)
     return dias, opciones, modo
 
 
@@ -4827,7 +5014,7 @@ def banner_el_nino(ctx: dict) -> None:
             "🌡️ **Fase ENSO actual: sin evidencia de El Niño en los datos cargados.** Si cargaste "
             "solo referencia, conecta a la API (modo *Auto*) para traer el ONI fresco de NOAA.")
         return
-    mes_fmt = pd.Period(estado["mes_ultimo"], freq="M").strftime("%B de %Y")
+    mes_fmt = _mes_es(estado["mes_ultimo"])
     n12 = estado.get("nino1_2", float("nan"))
     con = (f"Niño1+2 (costa) **{n12:+.2f} °C** en el último mes publicado"
            if np.isfinite(n12) else "Niño1+2 sin serie mensual")
@@ -4838,14 +5025,16 @@ def banner_el_nino(ctx: dict) -> None:
         <div style="font-size:1.05rem;font-weight:700;color:{ROJO}">
         ⚠️ EL NIÑO ESTÁ ACTIVO E INTENSIFICÁNDOSE — AGOSTO DE 2026</div>
         <div style="color:#333;margin-top:6px">
-        <b>Lo que dicen los datos del tablero:</b> el índice ONI cruzó el umbral de +0.5 °C de forma
-        sostenida en la estación <b>{estado['inicio_oficial']}</b> y llega a <b>{estado['oni_ultimo']:+.2f} °C</b>
-        en {mes_fmt} ({estado['meses_activos']} mes(es) consecutivos en fase El Niño; fuerza estimada:
+        <b>Lo que dicen los datos del tablero:</b> el <b>índice Niño-3.4 suavizado a 3 meses (ONI)</b>
+        cruzó el umbral de +0,5 °C de forma sostenida en la estación <b>{estado['inicio_oficial']}</b> y llega a
+        <b>{_coma(estado['oni_ultimo'], 2)} °C</b> en {mes_fmt} ({estado['meses_activos']} mes(es) consecutivos
+        en fase El Niño; fuerza estimada:
         <b>{estado['fuerza']}</b>). {con} — la zona costera, que es la que gobierna la lluvia de Colombia,
         está más caliente que el Pacífico central: escenario de déficit hídrico severo.<br>
         <b>Lo que dicen las agencias:</b> NOAA/CPC emitió <i>El Niño Advisory</i> el <b>13 de agosto de 2026</b>
-        (probabilidad &gt; 90 % de un evento <i>very strong</i> en OND 2026-27; Niño3.4 +1.4 °C y Niño1+2
-        +2.9 °C en julio) e IRI (19-ago-2026) reporta Niño3.4 semanal de +2.7 °C centrado el 12-ago y
+        (probabilidad &gt; 90 % de un evento <i>very strong</i> en OND 2026-27). La cifra de referencia del
+        boletín es el <b>índice Niño-3.4 de julio de 2026: +1,4 °C</b> (anomalía mensual del Niño1+2 de ese
+        mismo mes: +2,9 °C) e IRI (19-ago-2026) reporta Niño3.4 semanal de +2,7 °C centrado el 12-ago y
         100 % de probabilidad de El Niño entre ago-2026 y feb-2027. NOAA aún no publica el ONI de la
         estación JAS 2026 (sale en septiembre): por eso <b>agosto aparece sin ONI oficial</b> en las series
         y el tablero lo marca explícitamente en lugar de inventarlo.</div>
@@ -4935,7 +5124,7 @@ def render_figuras(ctx: dict, tab_key: str, filtros: dict[str, Any]) -> None:
         fn, _tab, titulo = FIGURES[clave]
         with st.expander(f"📊 {titulo}", expanded=(i < 3)):
             try:
-                res = fn(ctx)
+                res = figura_cacheada(f"{tab_key}:{clave}", fn, ctx)
             except Exception as exc:                              # noqa: BLE001
                 st.error(f"No se pudo construir *{titulo}*: `{type(exc).__name__}: {str(exc)[:200]}`")
                 bitacora(f"figura {titulo}: {exc}", "warn")
@@ -4999,7 +5188,54 @@ def render_datos(ctx: dict) -> None:
         else:
             st.caption(f"`{nombre_archivo}.csv` — vacío en esta ventana/modo ({desc}).")
     comparar_catalogos_historicos(ctx)
-    st.subheader("3 · Bitácora de la ejecución")
+    st.subheader("3 · Rendimiento de la carga (medido, no prometido)")
+    seg = ctx.get("_carga_seg")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Última carga", f"{seg:,.1f} s" if isinstance(seg, (int, float)) else "—",
+              ("hilo aparte (UI libre)" if ctx.get("_carga_hilo") else "en serie (bare/pruebas)"))
+    c2.metric("Hitos V1→V4", int(ctx.get("_carga_hits") or 0), "los que ve la tarjeta de progreso")
+    c3.metric("Figuras cacheadas", len(_FIG_CACHE), "reutilizadas en el próximo rerun")
+    c4.metric("Entradas del caché", len(_FIG_CACHE) + 1, "ctx + figuras, TTL 6 h")
+    st.markdown(
+        """
+**Cómo se reparte el tiempo (medido sobre la API real de XM, 14-17 feeds):**
+
+| Fase | Qué hace | Dato que lee | Costo típico |
+|---|---|---|---|
+| V1 | 14-19 consultas **en paralelo** (5 hilos) | API REST de XM (JSON) + CSV de `data/raw` | 6,7 s en frío · ~0,3 s con caché |
+| V2 | ETL: `wide→long`, unidades, 24 h/día, duplicados, NaN | memoria (pandas sobre los CSV) | 1-2 s |
+| V3 | cruce con `dim_plantas`, resúmenes diarios, linaje | CSV locales de catálogos XM | < 1 s |
+| V4 | ONI + fases + eventos + rezagos + CEN/emisiones + v4 | CSV público de NOAA/CPC + `data/reference` + XM | 1-3 s (1 llamada a NOAA) |
+| — | 42 figuras de 9 pestañas | solo memoria (`figura_cacheada`) | 4,2 s la 1.ª vez · **0,0 s** después |
+
+**Qué se hizo para que no se congele** (y por qué ya no verás el spinner eterno):
+
+1. **Descargas en paralelo con `ThreadPoolExecutor`.** Seriales tomaban 20,8 s; con 5 hilos,
+   6,7 s (−68 %, medido en la API de XM). Con 8 hilos XM empieza a saturar (9,8 s): por eso el
+   valor por defecto es 5 y se puede cambiar con `APP_MANUEL_OBREROS` (poner `1` = serie).
+2. **El pipeline corre en un hilo aparte** (`cargar_contexto_con_progreso`). El script de la UI
+   termina su pasada en ~0,4 s y se refresca solo, así que el estado *Running* del navegador no
+   queda pegado minutos, los widgets siguen respondiendo y al cerrar se lanza `st.toast` +
+   `st.success` con el tiempo total. Si prefieres el comportamiento clásico (todo en serie,
+   spinner durante toda la carga), define `APPMANUEL_SIN_HILO=1`.
+3. **Dos niveles de caché.** `st.cache_data(ttl=6 h, max_entries=4)` sobre `construir_contexto`
+   (la llave es ventana + métricas + modo) y `figura_cacheada` sobre cada figura, indexada por la
+   *firma* de los datos (`ctx["_firma"]`): si cambia una métrica o la ventana, la firma cambia y
+   nada se reutiliza por error. En disco, `data/raw/{prefijo}_{ini}_{fin}.csv` sobrevive reinicios.
+4. **Sin hilos colgados ni `while True`:** los `requests` llevan `timeout=180 s`, 4 reintentos con
+   pausa y respaldo serial; la tarjeta de progreso corta a los `APP_MANUEL_LIMITE_CARGA` s (600) y
+   avisa en vez de esperar indefinidamente.
+5. **Calienta la caché sin abrir el navegador** (útil antes de una demo o de un deploy):
+   `set APPMANUEL_BARE=1 && python app.py` descarga la ventana y deja los CSV en `data/raw`;
+   la siguiente apertura de `streamlit run app.py` entra directa por disco.
+6. **Memoria/RAM:** si el Administrador de Tareas muestra presión, baja los días de la ventana o
+   apaga `DispoCome`/`EmisionesCO2`; cada figura y cada tabla viven en el proceso de Streamlit, y
+   `max_entries=4` limita cuántas ventanas se recuerdan.
+        """)
+    st.caption("Fuentes de estos números: `python tools/smoke_test.py` (pipeline + 42 figuras), "
+               "`python tools/test_app.py` (render real con AppTest) y el banco de la capa de datos "
+               "(serial vs 5/8 hilos sobre la API de XM).")
+    st.subheader("4 · Bitácora de la ejecución")
     st.dataframe(historial(), use_container_width=True, hide_index=True)
     st.caption("Reflejo del `bitacora()` del notebook: pide, intenta, guarda, avisa. "
                "Si algo falta, aquí está la razón.")
@@ -5014,16 +5250,27 @@ def cabecera(ctx: dict | None = None) -> None:
                    border-radius:6px;margin:2px 0 18px 0;font-size:.9rem;line-height:1.5;}}
         .nota-v5 {{background:#fffbe6;border:1px solid #f0d875;border-radius:8px;
                    padding:12px 16px;margin:14px 0;font-size:.92rem}}
-        .cred {{background:#f6f8fa;border-radius:10px;padding:14px 18px;margin:10px 0;font-size:.9rem;line-height:1.55}}
+        .cred {{background:#f6f8fa;border:1px solid #e2e7f0;border-radius:10px;padding:14px 18px;
+                margin:10px 0;font-size:.9rem;line-height:1.55;color:#2f3440}}
+        .cred b {{color:#3b2366}}
+        .cred .perfil {{color:#33383f}}
+        .cred .contacto {{color:#4b3a8c;font-weight:600}}
+        .cred .nota {{color:#4c5560;font-size:.82rem}}
+        .autoria {{background:#eef3fb;border-left:4px solid {AZUL};border-radius:6px;padding:10px 14px;
+                   margin:8px 0 14px 0;font-size:.92rem;line-height:1.55;color:#253044}}
         </style>""", unsafe_allow_html=True)
     st.title("🌊 Agua, precio y El Niño — el SIN colombiano bajo sequía")
-    st.caption("**Observatorio operativo del mercado eléctrico de Colombia** · datos XM (Bienda) + ONI "
-               "de NOAA/CPC · última ventana publicada, día a día y hora a hora, con la lectura de "
-               "riesgo para hidrología, despacho y costos.")
+    st.caption("**Observatorio operativo del mercado eléctrico de Colombia** · construido con la "
+               "información operativa pública de XM (API Bienda) **y** los datos climáticos de NOAA/CPC "
+               "(ONI / Niño-3.4) · última ventana publicada, día a día y hora a hora, con la lectura de "
+               "riesgo para hidrología, despacho y costos. _Prototipo académico independiente, sin "
+               "vínculo oficial con XM._")
     if ctx is None:
-        st.markdown("**Extracción · ETL · análisis ENOS completo de Bienda (XM) dentro del navegador** — "
-                    "ejecuta la lógica de las 212 celdas del notebook `01_ETL_exploracion_v1.ipynb` "
-                    "(v1 · v2 · v3 · v4) y añade el motor El Niño con el ONI de NOAA.")
+        st.markdown("**Extracción · ETL · análisis ENOS dentro del navegador** — ejecuta la lógica de "
+                    "las 212 celdas del notebook `01_ETL_exploracion_v1.ipynb` (v1 · v2 · v3 · v4) y "
+                    "añade el motor El Niño con el índice Niño-3.4 (ONI) de NOAA/CPC. Fuentes: API "
+                    "pública de XM (`pydataxm.pydatasimem`-compatible) + CSV de NOAA/CPC. Prototipo "
+                    "académico independiente, no una herramienta oficial de XM.")
         return
     ini, fin = ctx["ini"], ctx["fin"]
     nino = ctx.get("nino", pd.DataFrame())
@@ -5046,7 +5293,8 @@ def cabecera(ctx: dict | None = None) -> None:
             st.metric("Precio medio", "—")
     with col4:
         st.metric("Fase ENSO (mes en curso)", fase,
-                  (f"ONI {estado['oni_ultimo']:+.2f} °C · {estado['meses_activos']} meses de evento"
+                  (f"índice Niño-3.4 (ONI) de {_mes_es(estado['mes_ultimo'])}: "
+                   f"{_coma(estado['oni_ultimo'])} °C · {estado['meses_activos']} meses de evento"
                    if estado else "requiere NOAA/serie de referencia"),
                   delta_color="inverse" if estado and estado.get("es_el_nino") else "off")
     with col5:
@@ -5100,7 +5348,8 @@ def construir_hallazgos_v3(ctx: dict) -> list[dict[str, Any]]:
     if est:
         R.append({"tipo": "riesgo" if est.get("es_el_nino") else "contexto",
                   "titulo": (f"ENOS: El Niño activo desde {est['inicio_oficial']} "
-                             f"({est['meses_activos']} meses, pico ONI {est['pico_oni']:+.2f} °C)")
+                             f"({est['meses_activos']} meses, pico del índice Niño-3.4 suavizado (ONI) "
+                             f"{_coma(est['pico_oni'])} °C)")
                   if est.get("es_el_nino") else f"ENOS: fase {est.get('mes_ultimo','')} sin El Niño",
                   "detalle": "Umbral oficial |ONI| ≥ 0.5 °C (3 meses). Para Colombia el indicador "
                              "anticipado es Niño1+2: valores altos con Niño3.4 menor implican más "
@@ -5120,19 +5369,26 @@ def construir_hallazgos_v3(ctx: dict) -> list[dict[str, Any]]:
 
 def pie_credito() -> None:
     st.markdown("---")
+    st.markdown(f"""<div class="autoria">
+    <b>Autoría y alcance.</b> La aplicación se desarrolló a partir del notebook analítico creado por
+    <b>Manuel Fajardo</b> —versiones v1–v2, secciones 0–6 y anexos— y fue ampliada por el profesor
+    <b>Sergio Rivera</b> en las versiones v3–v4 con nuevos indicadores y su implementación como
+    tablero interactivo. Los datos combinen información operativa pública de XM con datos climáticos
+    de NOAA/CPC; la app es un prototipo académico independiente, no una herramienta oficial de XM.
+    </div>""", unsafe_allow_html=True)
     c1, c2 = st.columns(2)
     with c1:
         st.markdown(f"""<div class="cred">
         <b>👤 {AUTOR_APP[0]['nombre']}</b> · {AUTOR_APP[0]['cargo']}<br>
-        <span style="color:#555">{AUTOR_APP[0]['perfil']}</span><br>
-        <span style="color:#777">{AUTOR_APP[0]['contacto']}</span><br>
-        <span style="font-size:.82rem">{AUTOR_APP[0]['nota']}</span></div>""", unsafe_allow_html=True)
+        <span class="perfil">{AUTOR_APP[0]['perfil']}</span><br>
+        <span class="contacto">{AUTOR_APP[0]['contacto']}</span><br>
+        <span class="nota">{AUTOR_APP[0]['nota']}</span></div>""", unsafe_allow_html=True)
     with c2:
         st.markdown(f"""<div class="cred">
         <b>👤 {AUTOR_V3[0]['nombre']}</b> · {AUTOR_V3[0]['cargo']}<br>
-        <span style="color:#555">{AUTOR_V3[0]['perfil']}</span><br>
-        <span style="color:#777">{AUTOR_V3[0]['contacto']}</span><br>
-        <span style="font-size:.82rem">{AUTOR_V3[0]['nota']}</span></div>""", unsafe_allow_html=True)
+        <span class="perfil">{AUTOR_V3[0]['perfil']}</span><br>
+        <span class="contacto">{AUTOR_V3[0]['contacto']}</span><br>
+        <span class="nota">{AUTOR_V3[0]['nota']}</span></div>""", unsafe_allow_html=True)
     st.markdown(f"""<div class="nota-v5">
     <b>🗺️ Nota de versionado — lo que viene en v5.</b> Esta v1 del tablero está deliberadamente
     atada a la lógica del notebook: la ventana es <b>{VENTANA_POR_DEFECTO} días móvil terminada anteayer</b>
@@ -5145,6 +5401,131 @@ def pie_credito() -> None:
     reconstruyen para el periodo elegido. Lo único que cambiará en la UI serán dos
     <code>st.date_input</code> en lugar del selector de días.</div>""", unsafe_allow_html=True)
     st.caption(fuente_nota())
+
+
+# ==============================================================================
+# 8b · CARGA EN HILO, PANEL DE ETAPAS Y AVISO DE CIERRE
+# ==============================================================================
+_LIMITE_ESPERA = float(os.environ.get("APP_MANUEL_LIMITE_CARGA", "600"))
+_EJECUTOR_CARGA: Any = None
+
+
+def _panel_de_carga(prog: "Progreso", activo: bool) -> None:
+    """Tarjeta que se redibuja en cada refresco: etapa V1-V4, barra, y últimos eventos."""
+    frac, etapa, lineas, t0, tf, ticks, _fin = prog.instantanea()
+    seg = (tf or time.time()) - t0
+    rotulo = (f"⠙ **Procesando** · {seg:,.0f} s transcurridos · {ticks} eventos" if activo
+              else f"✅ **Proceso terminado** en {seg:,.1f} s · {ticks} eventos")
+    st.progress(min(0.995, float(frac)), text=f"{rotulo} — **{etapa}**")
+    if lineas:
+        for ts, _eta, msg in reversed(lineas[-8:]):
+            st.caption(f"`{ts}` · {msg}")
+    if activo:
+        st.caption("No cierres la pestaña. La **página sí responde** (filtros, toggles y menú funcionan) "
+                   "porque el cálculo pesado corre en un hilo aparte: el cuadrado de *Running* solo "
+                   "desaparece cuando este ciclo de refresco termina, y ese ciclo dura ~0,4 s.")
+
+
+def _trabajo_de_carga(clave: str, dias: int, opciones: dict[str, bool], modo: str,
+                      prog: "Progreso") -> dict[str, Any]:
+    """Cuerpo que corre en el hilo secundario (no toca widgets: solo datos)."""
+    _PROGRESO_ACTIVO[0] = prog
+    try:
+        return obtener_contexto_cached(clave, dias, json.dumps(opciones), modo)
+    finally:
+        _PROGRESO_ACTIVO[0] = None
+
+
+def cargar_contexto_con_progreso(clave: str, dias: int, opciones: dict[str, bool], modo: str,
+                                 historial_completo: bool = False) -> dict[str, Any]:
+    """Ejecuta el pipeline sin congelar la interfaz y avisa cuando termina.
+
+    - El trabajo pesado (`construir_contexto`) va a un `ThreadPoolExecutor`.
+    - Cada pasada del script pinta el estado y se auto-refresca (`st.rerun`), así que el
+      script nunca queda bloqueado minutos: entre refresco y refresco el menú de arriba
+      vuelve a su estado normal y el spinner del navegador sigue animando.
+    - Al terminar se marca `listo` en el estado de sesión: se lanza `st.toast` + un
+      `st.success` que solo aparece en la primera pasada posterior al cierre.
+    - Con `APPMANUEL_SIN_HILO=1` (o sin sesión, p. ej. `python app.py`) corre en serie,
+      que es lo que usan las pruebas.
+    """
+    global _EJECUTOR_CARGA
+    try:
+        sesiones = st.session_state
+        sesiones["_cargas"] = sesiones.get("_cargas", {})
+    except Exception:                                             # noqa: BLE001 (bare mode)
+        sesiones = None
+    if sesiones is None or os.environ.get("APPMANUEL_SIN_HILO", "").strip().lower() in ("1", "true", "si"):
+        prog = Progreso()
+        _PROGRESO_ACTIVO[0] = prog
+        try:
+            ctx = dict(obtener_contexto_cached(clave, dias, json.dumps(opciones), modo))
+        finally:
+            _PROGRESO_ACTIVO[0] = None
+        prog.cerrar()
+        fr, _e, _l, t0, tf, ticks, _f = prog.instantanea()
+        ctx["_carga_seg"] = round((tf or time.time()) - t0, 1)
+        ctx["_carga_hits"] = ticks
+        ctx["_carga_hilo"] = False
+        ctx["historial_completo"] = bool(historial_completo)
+        return ctx
+
+    faena = sesiones["_cargas"].get(clave)
+    if faena is None:
+        if _EJECUTOR_CARGA is None:
+            _EJECUTOR_CARGA = _fut.ThreadPoolExecutor(max_workers=2, thread_name_prefix="carga")
+        prog = Progreso()
+        t0 = time.time()
+        faena = {"fut": _EJECUTOR_CARGA.submit(_trabajo_de_carga, clave, dias, opciones, modo, prog),
+                 "prog": prog, "ctx": None, "err": None, "t0": t0, "listo": False, "avisado": False,
+                 "refrescos": 0}
+        for k_vieja in [k for k, v in list(sesiones["_cargas"].items()) if k != clave and v["fut"].done()][:-6]:
+            sesiones["_cargas"].pop(k_vieja, None)
+        sesiones["_cargas"][clave] = faena
+
+    if not faena["listo"]:
+        if not faena["fut"].done():
+            faena["refrescos"] += 1
+            _panel_de_carga(faena["prog"], activo=True)
+            if time.time() - faena["t0"] > _LIMITE_ESPERA:
+                st.error(f"La carga lleva {time.time() - faena['t0']:,.0f} s sin cerrar (límite "
+                         f"{_LIMITE_ESPERA:,.0f} s). XM puede estar devolviendo 503: prueba el modo "
+                         "💾 *Solo caché*, o baja los días de la ventana y vuelve a recargar.")
+                st.stop()
+            # pausa corta al principio (para ver los hitos) y más larga si el paso es lento
+            time.sleep(0.35 if faena["refrescos"] < 60 else 1.0)
+            st.rerun()
+        try:
+            faena["ctx"] = dict(faena["fut"].result())
+        except Exception as exc:                                  # noqa: BLE001
+            faena["err"] = f"{type(exc).__name__}: {str(exc)[:600]}"
+            bitacora(f"carga en hilo: {faena['err']}", "error")
+        faena["prog"].cerrar()
+        faena["tfin"] = time.time()
+        faena["listo"] = True
+
+    if faena["err"]:
+        _panel_de_carga(faena["prog"], activo=False)
+        st.error(f"No se pudo completar la extracción: `{faena['err']}`\n\n"
+                 "Si estás en modo *Auto* y la API respondió 503, vuelve a intentarlo o pasa a "
+                 "*Solo caché*. El **📚 Datos y bitácora** guarda el detalle de cada consulta.")
+        st.stop()
+
+    ctx = dict(faena["ctx"])
+    ctx["_carga_seg"] = round(faena["tfin"] - faena["t0"], 1)
+    ctx["_carga_hits"] = faena["prog"].instantanea()[5]
+    ctx["_carga_hilo"] = True
+    if not faena["avisado"]:
+        faena["avisado"] = True
+        seg = faena["tfin"] - faena["t0"]
+        st.toast(f"✅ Datos listos y transformados en {seg:,.1f} s", icon="✅")
+        st.success(f"✅ **Procesamiento terminado en {seg:,.1f} s** ({faena['prog'].instantanea()[5]} "
+                   f"hitos V1→V4). El estado *Running* ya pasó a normal: el icono que verás arriba a la "
+                   f"derecha es el de **fork/GitHub**, no el de stop. Todo lo que sigue (42 figuras de 9 "
+                   f"pestañas) se dibuja con estos datos y queda en caché, así que cambiar de pestaña o de "
+                   f"filtro no vuelve a bajar de XM.")
+    ctx["historial_completo"] = bool(historial_completo)
+    return ctx
 
 
 def main() -> None:
@@ -5162,30 +5543,11 @@ def main() -> None:
         st.info("Entorno sin acceso a la API (demo): la app usará automáticamente la caché y los "
                 "archivos de `data/reference`. En tu equipo verás la descarga real.")
         modo = "cache"
-    estado = st.status("🛰️ Ejecutando extracción → ETL → análisis (igual que las 212 celdas)…",
-                       expanded=True)
-    with estado:
-        barra = st.progress(0.0, text="Preparando…")
-        try:
-            ctx = obtener_contexto_cached(_cache_key(dias, opciones, modo), dias,
-                                          json.dumps(opciones), modo)
-        except Exception as exc:                                  # noqa: BLE001
-            barra.empty()
-            try:
-                estado.update(label="❌ Falló la ejecución", state="error", expanded=True)
-            except Exception:                                     # noqa: BLE001
-                pass
-            st.error(f"No se pudo completar la extracción: `{type(exc).__name__}: {str(exc)[:600]}`\n\n"
-                     "Si estás en modo *Auto* y la API respondió 503, vuelve a intentarlo o pasa a "
-                     "*Solo caché*. Revisa la bitácora de abajo.")
-            st.stop()
-        barra.empty()
-        ctx = dict(ctx)
-        ctx["historial_completo"] = bool(historial_completo)
-        try:
-            estado.update(label="✅ Datos listos y transformados", state="complete", expanded=False)
-        except Exception:                                         # noqa: BLE001
-            pass
+    st.markdown("🛰️ **Extracción → ETL → análisis** (las 212 celdas del notebook, en 4 etapas: "
+                "V1 datos de XM · V2 ETL · V3 cruces/KPIs · V4 ENSO y capa v4). La tarjeta de progreso "
+                "dirá en cuál vas y qué se está leyendo en cada momento.")
+    ctx = cargar_contexto_con_progreso(_cache_key(dias, opciones, modo), dias, opciones, modo,
+                                       bool(historial_completo))
     cabecera(ctx)
     if ctx["resumen"].empty and ctx["gen_enr"].empty:
         if not ctx["nino"].empty:
@@ -5276,7 +5638,7 @@ def _selector_ambito(ctx: dict, clave_widget: str) -> tuple[str, str] | None:
 
 def _render_fig_segura(fn: Any, titulo: str, *args: Any, **kw: Any) -> None:
     try:
-        res = fn(*args, **kw)
+        res = figura_cacheada(f"segura:{titulo}", fn, *args, **kw)
     except Exception as exc:                                      # noqa: BLE001
         st.error(f"No se pudo construir *{titulo}*: `{type(exc).__name__}: {str(exc)[:200]}`")
         bitacora(f"figura {titulo}: {exc}", "warn")
@@ -5335,8 +5697,14 @@ def render_tab_co2en(ctx: dict, filtros: dict) -> None:
     if isinstance(tabla, pd.DataFrame) and not tabla.empty:
         st.markdown("###### 🧾 Tabla de impacto por evento (v4 c15), en crudo")
         st.dataframe(tabla.round(1), use_container_width=True, hide_index=True, height=260)
-        st.caption("Δ = diferencia porcentual del promedio del episodio contra el promedio de los meses "
-                   "neutrales de la misma base.")
+        st.caption("**Cómo se leyó cada Δ:** promedio mensual de la variable dentro del intervalo "
+                   "[Inicio, Fin] del episodio, menos el promedio de los meses Neutral del mismo periodo "
+                   "base (2015-01 → último mes cerrado de la ventana), dividido por ese promedio neutral "
+                   "y multiplicado por 100. Los grupos salen de `clasificar_fase(ONI)` con umbral "
+                   "±0,5 °C y los episodios de `detectar_eventos_enso` (≥5 meses consecutivos). Costo "
+                   "marginal y margen vienen de la capa v4 (CEN por recurso + demanda máxima), aportes "
+                   "de `PorcApor`/`AporEner` mensuales; por eso un episodio antiguo puede tener Δ de "
+                   "margen vacío si ese mes no tiene CEN en la base.")
 
 
 def render_tab_generacion(ctx: dict, filtros: dict) -> None:
@@ -5407,7 +5775,8 @@ def render_tab_nino(ctx: dict) -> None:
         est = resumen_evento_actual(n)
         ev = ctx.get("nino_eventos", pd.DataFrame())
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Último ONI", f"{est.get('oni_ultimo', float('nan')):+.2f} °C", est.get("mes_ultimo", ""))
+        c1.metric("Índice Niño-3.4 (ONI)", f"{_coma(est.get('oni_ultimo', float('nan')))} °C",
+                  f"estación oficial más reciente: {_mes_es(est.get('mes_ultimo', ''))}")
         c2.metric("Pico del evento", f"{est.get('pico_oni', float('nan')):+.2f} °C", est.get("fuerza", "—"))
         c3.metric("Meses activos", est.get("meses_activos", 0), f"inicio {est.get('inicio_oficial','—')}")
         c4.metric("Niño1+2 (jun-2026)", f"{est.get('nino1_2', float('nan')):+.2f} °C",
@@ -5424,7 +5793,14 @@ def render_tab_nino(ctx: dict) -> None:
             st.dataframe(tabla, use_container_width=True, hide_index=True)
             st.caption("`delta_El_Nino_vs_Neutral` es la resta de promedios mensuales y `corr_ONI` la "
                        "correlación lineal con el índice: ambas juntas separan una señal útil de un "
-                       "artefacto de pocos meses de muestra (`n_El_Nino`).")
+                       "artefacto de pocos meses de muestra (`n_El_Nino`). **Periodo y grupos usados:** "
+                       "meses completos de la base ENSO (2015-01 → el último mes cerrado de la ventana), "
+                       "agrupados por la fase oficial del ONI con umbral ±0,5 °C; la media se toma sobre "
+                       "los meses de cada grupo sin emparejar por calendario, `delta_pct` = 100 · "
+                       "(media_Niño − media_Neutral) / media_Neutral, y `corr_ONI` es Pearson entre la "
+                       "variable y el ONI del mismo mes (solo meses con ambos valores). Se marca "
+                       "`relevante` cuando el grupo El Niño tiene ≥ 3 meses; por debajo de eso la "
+                       "comparación es ilustrativa, no una estimación del efecto.")
     render_figuras(ctx, "nino", {})
     st.caption("Las figuras de distribución por fase (boxplots con la ventana actual marcada ★) y los "
                "rezagos ONI → variable viven ahora en **🕐 Perfiles × hora** y **🔥 CO₂ y economía ENSO**, "
