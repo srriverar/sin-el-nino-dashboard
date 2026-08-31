@@ -359,6 +359,12 @@ AUTOR_V3 = [{
             "fenómeno El Niño/La Niña, indisponibilidad, margen y costo marginal.",
 }]
 
+#: repositorio donde vive el notebook original (v1-v4, 212 celdas) y esta app
+REPO_NOTEBOOK = "https://github.com/srriverar/sin-el-nino-dashboard"
+NOTA_REPO = (
+    f"El código de las versiones **v1 a v4** (el notebook `01_ETL_exploracion_v1.ipynb`, 212 celdas, y "
+    f"su port a esta app) se puede revisar en [{REPO_NOTEBOOK.replace('https://', '')}]({REPO_NOTEBOOK})."
+)
 FUENTE = ("Información operativa **pública de XM S.A. E.S.P.** (API Bienda, https://servapibi.xm.com.co) "
           "**y datos climáticos de NOAA/CPC** (ONI y anomalías Niño-3.4 / Niño1+2, "
           "cpc.ncep.noaa.gov/data/indices); aviso ENSO citado: CPC 13-ago-2026 e IRI 19-ago-2026. "
@@ -494,7 +500,7 @@ ETAPAS: dict[str, tuple[str, str]] = {
     "V4": ("V4 · ENSO (NOAA) y capa v4",
            "CSV público de NOAA/CPC (oni.ascii.txt), semillas `data/reference` y CEN/emisiones de XM"),
     "OK": ("Listo · tablas analíticas compuestas",
-           "ctx completo disponible para las 42 figuras de las 9 pestañas"),
+           "ctx completo disponible para las 44 figuras de las 9 pestañas"),
 }
 
 
@@ -1061,6 +1067,175 @@ def sistema_hora_a_dia(sistema: pd.DataFrame) -> pd.DataFrame:
     if "Hora" in sistema.columns:
         perfil = sistema.groupby("Hora", as_index=False)[num].mean()
     return diario, perfil
+
+
+# ==============================================================================
+# 1c · AUDITORÍA DE COMPLETITUD: días que XM aún publica preliminares
+# ==============================================================================
+#: feeds cuya suma diaria debe ser ~constante: si un día cae muy por debajo de su
+#: mediana, el día NO bajó: XM todavía no lo cerró (publica D+1/D+2 por cortes).
+FEEDS_SENSIBLES = ("DemaReal_Sistema", "Gene_Sistema", "Gene_Recurso", "DemaMaxPot_Sistema")
+UMBRAL_DIA_PRELIMINAR = float(os.environ.get("APP_MANUEL_UMBRAL_DIA", "0.60"))
+MIRADA_DIAS_FINALES = 4            # solo se sospecha de los últimos días de la serie
+
+
+def _totales_diarios_feed(df_raw: pd.DataFrame) -> pd.Series:
+    """Suma diaria de un crudo 'wide' de XM (Date + Values_HourNN o Value)."""
+    if df_raw is None or df_raw.empty or "Date" not in df_raw.columns:
+        return pd.Series(dtype="float64")
+    d = df_raw.copy()
+    d["_f"] = pd.to_datetime(d["Date"], errors="coerce").dt.date
+    horas = [c for c in d.columns if str(c).startswith("Values_Hour")]
+    if horas:
+        for c in horas:
+            d[c] = pd.to_numeric(d[c], errors="coerce")
+        ser = d.groupby("_f")[horas].sum().sum(axis=1)
+        nh = d.assign(_nh=d[horas].notna().sum(axis=1)).groupby("_f")["_nh"].max()
+    elif "Value" in d.columns:
+        d["_v"] = pd.to_numeric(d["Value"], errors="coerce")
+        ser = d.groupby("_f")["_v"].sum()
+        nh = d.groupby("_f")["_v"].size()
+    else:
+        return pd.Series(dtype="float64")
+    return pd.DataFrame({"total": ser, "horas": nh}).dropna(subset=["total"])["total"]
+
+
+def podar_dias_provisionales(res: dict[str, dict[str, Any]], *, incluir: bool = False,
+                             progreso=None) -> tuple[dict[str, dict[str, Any]], pd.DataFrame]:
+    """Detecta (y por defecto excluye) los días que XM todavía trae a medias.
+
+    Regla, verificable: para cada feed volumétrico se compara el total del día con la
+    mediana de sus propios días (excluyendo los 4 últimos). Si el día cae por debajo del
+    60 % de esa mediana **y** es uno de los últimos de la serie, está preliminar: no es
+    que la demanda haya caído, es que XM aún no cierra el día (las primeras entregas
+    llegan con una fracción de las horas/agentes reportados). Se excluye de TODOS los
+    feeds a la vez para que ningún agregado mezcle un día cerrado con uno abierto (ese
+    era el origen del 'balance = +209 GWh' y de la caída de demanda del 75 %).
+    """
+    totales = {nom: _totales_diarios_feed(r.get("df", pd.DataFrame()))
+               for nom, r in res.items() if isinstance(r, dict) and r.get("df") is not None}
+    totales = {k: v for k, v in totales.items() if k in FEEDS_SENSIBLES and not v.empty and len(v) >= 6}
+    if not totales:
+        return res, pd.DataFrame()
+    sospecha: dict[Any, dict[str, float]] = {}
+    for nom, ser in totales.items():
+        base = ser.iloc[:-MIRADA_DIAS_FINALES] if len(ser) > MIRADA_DIAS_FINALES else ser
+        med = float(base.median()) if len(base) else float("nan")
+        if not np.isfinite(med) or med <= 0:
+            continue
+        ultimos = list(ser.index)[-MIRADA_DIAS_FINALES:]
+        for f in ultimos:
+            val = float(ser.loc[f])
+            ratio = val / med
+            if ratio < UMBRAL_DIA_PRELIMINAR:
+                d = sospecha.setdefault(f, {"min_ratio": ratio, "feeds": []})
+                d["min_ratio"] = min(d["min_ratio"], ratio)
+                d["feeds"].append(f"{nom} {val:,.0f} vs mediana {med:,.0f}")
+    if not sospecha:
+        return res, pd.DataFrame()
+    filas = [{"Fecha": f, "día de la semana": dt.date(*map(int, str(f).split("-"))).strftime("%A"),
+              "ratio mínimo vs mediana": f"{d['min_ratio'] * 100:,.0f} %",
+              "feeds que lo delatan": "; ".join(d["feeds"][:3]),
+              "tratado como": "EXCLUIDO de los agregados" if not incluir else "incluido (aviso activo)"}
+             for f, d in sorted(sospecha.items())]
+    prov = pd.DataFrame(filas)
+    if progreso:
+        try:
+            progreso(0.55, "[app] Auditoría de completitud (no existe en el notebook): días "
+                     "provisionales en XM: " + ", ".join(str(x) for x in sorted(sospecha)) +
+                     ("" if incluir else " → excluidos de los agregados"), ETAPAS["V2"][0])
+        except Exception:                                         # noqa: BLE001
+            pass
+    if incluir:
+        return res, prov
+    limpi = {}
+    for nom, r in res.items():
+        df = r.get("df")
+        if not isinstance(df, pd.DataFrame) or df.empty or "Date" not in df.columns:
+            limpi[nom] = r
+            continue
+        fchas = pd.to_datetime(df["Date"], errors="coerce").dt.date
+        if not fchas.isin(sospecha).any():
+            limpi[nom] = r
+            continue
+        df2 = df.loc[~fchas.isin(sospecha)].reset_index(drop=True)
+        r2 = dict(r)
+        r2.update(df=df2, filas=len(df2),
+                  nota=(r.get("nota", "") + f" · excluidos {len(sospecha)} día(s) preliminar(es)").strip(" ·"))
+        limpi[nom] = r2
+    bitacora(f"Completitud: {len(sospecha)} día(s) preliminares de XM excluidos de todos los feeds "
+             f"({', '.join(str(x) for x in sorted(sospecha))}); umbral {UMBRAL_DIA_PRELIMINAR:.0%} de la "
+             f"mediana del propio feed", "warn")
+    return limpi, prov
+
+
+def validar_tablas_analiticas(tablas: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Espejo de `validar_tablas_analiticas` (celda 61 del notebook): reglas de rango y unicidad.
+
+    No oculta observaciones: reporta nulos, valores fuera de rango y duplicados del grano
+    (planta × fecha × hora) por tabla. Es la prueba de que los números que se grafican vienen
+    de tablas sanas; la app amplía el cuadriculado del notebook con las tablas de v3/v4.
+    """
+    reglas = [
+        ("fact_generacion", "gen", "Generacion_kWh", 0, None),
+        ("fact_demanda", "sistema", "Demanda_MW", 0, None),
+        ("fact_precio", "sistema", "Precio_Bolsa_COP_kWh", None, None),
+        ("costo_marginal", "costo_marginal", "Costo_Marginal_COP_kWh", None, None),
+        ("fact_embalses", "embalses", "Volumen_Pct", 0, 100),
+        ("fact_aportes", "aportes", "Aportes_kWh", 0, None),
+        # Aportes_Pct en la app es "% de la media histórica": puede superar 100 sin ser un error,
+        # por eso se exige piso (0) pero no techo, a diferencia del nivel de embalses.
+        ("fact_aportes_pct", "aportes_pct", "Aportes_Pct", 0, None),
+        ("fact_emisiones", "emisiones", "tCO2", 0, None),
+        ("fact_capacidad", "cen_recurso", "Potencia_Confiable_kW", 0, None),
+        ("resumen_diario", "resumen", "Demanda_GWh", 0, None),
+        ("resumen_diario_precio", "resumen", "Precio_Ponderado_COP_kWh", 0, None),
+    ]
+    filas = []
+    for nombre, clave_tabla, columna, minimo, maximo in reglas:
+        df = tablas.get(clave_tabla)
+        if df is None or getattr(df, "empty", True) or columna not in getattr(df, "columns", []):
+            continue
+        valores = pd.to_numeric(df[columna], errors="coerce")
+        fuera = pd.Series(False, index=df.index)
+        if minimo is not None:
+            fuera |= valores < minimo
+        if maximo is not None:
+            fuera |= valores > maximo
+        # grano tal como lo define el notebook, ampliado con la dimensión de detalle que traiga la tabla
+        claves = [x for x in ("Codigo_Planta", "Fecha", "Hora", "Combustible", "Zona", "Region")
+                  if x in df.columns]
+        duplicados = int(df.duplicated(claves).sum()) if len(claves) >= 2 else 0
+        horas = (int(pd.to_numeric(df["Hora"], errors="coerce").dropna().nunique())
+                 if "Hora" in df.columns else 0)
+        dias = (int(pd.to_datetime(df["Fecha"], errors="coerce").dt.date.nunique())
+                if "Fecha" in df.columns else 0)
+        nulos = int(valores.isna().sum())
+        fuera_n = int(fuera.sum())
+        estado = ("🔴 fuera de rango" if fuera_n else
+                  ("🟠 nulos estructurales" if nulos else "🟢 ok"))
+        filas.append({"tabla": nombre, "columna": columna, "filas": int(len(df)),
+                      "días": dias, "horas_vistas": int(horas),
+                      "grano": "horaria (24 h)" if horas else "diaria",
+                      "nulos_valor": int(nulos), "fuera_rango": int(fuera_n),
+                      "duplicados_grano": int(duplicados), "grano_revisado": " × ".join(claves),
+                      "estado": estado})
+    out = pd.DataFrame(filas)
+    for _c in ("filas", "días", "horas_vistas", "nulos_valor", "fuera_rango", "duplicados_grano"):
+        if _c in out:                       # tipos duros: st.dataframe serializa con Arrow
+            out[_c] = pd.to_numeric(out[_c], errors="coerce").fillna(0).astype(int)
+    if not out.empty:
+        mal = out.loc[out["estado"].str.startswith("🔴"), "tabla"].tolist()
+        nul = out.loc[out["estado"].str.startswith("🟠"), "tabla"].tolist()
+        if mal:
+            bitacora(f"Validación (c61): {len(mal)} tabla(s) con valores fuera de rango: {', '.join(mal)}", "error")
+        if nul:
+            bitacora(f"Validación (c61): nulos estructurales (planta/hora que no reportó) en "
+                     f"{', '.join(nul)} — no se imputan, se grafican como ausencia", "info")
+        else:
+            bitacora(f"Validación (c61): {len(out)} tablas analíticas sin valores fuera de rango y "
+                     f"sin duplicados de grano", "info")
+    return out
 
 
 def resumen_diario(sistema: pd.DataFrame, embalses: pd.DataFrame, aportes: pd.DataFrame,
@@ -1822,7 +1997,7 @@ def procesar_todas_las_metricas(opciones: dict[str, bool]) -> list[dict[str, Any
 
 
 def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
-                       progreso=None) -> dict[str, Any]:
+                       progreso=None, incluir_provisionales: bool = False) -> dict[str, Any]:
     """Descarga + ETL completo. Devuelve `ctx` con todas las tablas del notebook.
 
     modo: 'auto' | 'api' | 'cache' | 'offline'  (offline = solo data/raw y data/reference).
@@ -1831,14 +2006,21 @@ def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
 
     progreso = progreso or _PROGRESO_ACTIVO[0]
 
-    def hitos(txt: str, frac: float | None = None, etapa: str | None = None):
+    def hitos(txt: str, frac: float | None = None, etapa: str | None = None,
+              celda: int | tuple[int, int] | None = None):
         """Hito del pipeline → bitácora + panel de progreso (si hay).
 
         `etapa` es la clave de `ETAPAS` ('V1'..'V4','OK'): al cambiarla, la UI anuncia en qué
-        capa del notebook va y qué tipo de dato está tocando en ese momento.
+        capa del notebook va y qué tipo de dato está tocando en ese momento. `celda` (o
+        `(inicio, fin)`) es el ancla dentro de `01_ETL_exploracion_v1.json`: se imprime en el
+        progreso para que se pueda seguir celda por celda qué se está ejecutando.
         """
         if etapa and etapa in ETAPAS:
-            etapa_actual["v"] = f"{ETAPAS[etapa][0]} — {ETAPAS[etapa][1]}"
+            rango = celdas_de_etapa(etapa)
+            etapa_actual["v"] = (f"{ETAPAS[etapa][0]} — {ETAPAS[etapa][1]}"
+                                 + (f" · notebook {rango}" if rango else ""))
+        if celda is not None:
+            txt = f"[nb {'celda %d' % celda if isinstance(celda, int) else 'celdas %d-%d' % tuple(celda)}] {txt}"
         bitacora(txt, "info")
         if progreso:
             try:
@@ -1880,11 +2062,11 @@ def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
                 n = contador["n"]
             notas = f" · {r['nota']}" if r.get("nota") else ""
             hitos(f"[{n}/{total}] {m.metric_id}/{m.entity} · {int(r.get('filas') or 0):,} filas · "
-                  f"{r.get('origen', '—')}{notas}", 0.04 + 0.46 * n / total, "V1")
+                  f"{r.get('origen', '—')}{notas}", 0.04 + 0.46 * n / total, "V1", celda=(8, 11))
             return m.nombre, r
 
         hitos(f"Consultando {total} feeds en paralelo (5 hilos): API pública de XM y, si ya existe, "
-              f"el CSV de data/raw", 0.03, "V1")
+              f"el CSV de data/raw", 0.03, "V1", celda=(7, 20))
         try:
             obreros = max(1, min(int(os.environ.get("APP_MANUEL_OBREROS", "5") or 5), total))
             with _fut.ThreadPoolExecutor(max_workers=obreros, thread_name_prefix="xm") as ex:
@@ -1895,7 +2077,24 @@ def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
             salidas = [_una(m) for m in tareas]
         fuera = dict(salidas)
         res.update({nom: fuera[nom] for nom in orden if nom in fuera})
-    hitos("Normalizando y uniendo tablas (wide→long, unidades, 24 h por día)…", 0.55, "V2")
+    # 2b) auditoría de completitud ANTES de cualquier agregado: XM publica el día D en D+1/D+2
+    #     y las primeras entregas llegan con una fracción del día. Sin este paso, el último día
+    #     aparece como "la demanda cayó 75 %" y el balance (gen − dem) se infla +200 GWh.
+    res, prov_dias = podar_dias_provisionales(res, incluir=bool(incluir_provisionales),
+                                              progreso=progreso)
+    fin_efectiva = fin
+    for _nom in ("DemaReal_Sistema", "Gene_Sistema", "PrecBolsNaci_Sistema"):
+        _df = res.get(_nom, {}).get("df", pd.DataFrame()) if isinstance(res.get(_nom), dict) else pd.DataFrame()
+        if isinstance(_df, pd.DataFrame) and not _df.empty and "Date" in _df.columns:
+            _mx = pd.to_datetime(_df["Date"], errors="coerce").max()
+            if pd.notna(_mx):
+                fin_efectiva = min(fin_efectiva, _mx.date())
+                break
+    if fin_efectiva != fin or not prov_dias.empty:
+        hitos(f"Último día con datos cerrados: {fin_efectiva} (la ventana pedía hasta {fin}; "
+              f"{len(prov_dias)} día(s) siguen preliminares en XM)", 0.56, "V2")
+    hitos("Normalizando y uniendo tablas (wide→long, unidades, 24 h por día)…", 0.58, "V2",
+          celda=(59, 60))
 
     # --------------------------- ETL ------------------------------------------------
     def pct_o_fraccion(df: pd.DataFrame, col: str) -> pd.DataFrame:
@@ -2055,7 +2254,7 @@ def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
         else:
             sistema_v4["CEN_MW"] = np.nan
     resumen = resumen_diario(sistema, emb, apo_pct, esc, precio_pond)
-    hitos("Cruce con dim_plantas y resúmenes diarios…", 0.62, "V3")
+    hitos("Cruce con dim_plantas, resúmenes diarios y validación (c61)…", 0.62, "V3")
 
     # factores de planta (usa la serie ENSO mensual si hay crudos; si no, solo la ventana)
     fp = factores_planta(gen_enr if not gen_enr.empty else gen_tec, cen_recurso, dim)
@@ -2104,7 +2303,7 @@ def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
     hallazgos = construir_hallazgos({"resumen_diario": resumen, "sistema_diario": pd.DataFrame(),
                                      "correlaciones": correlaciones, "gen_enriquecida": gen_enr,
                                      "dim_plantas": dim})
-    hitos("Motor El Niño (ONI + fases + eventos)…", 0.70, "V4")
+    hitos("Motor El Niño (ONI + fases + eventos, celdas 155-159)…", 0.70, "V4")
     nino_res = construir_nino_mensual(forzar_recarga=(modo in ("auto", "api")), modo=modo)
     nino_df = nino_res["df"]
     # el mes en curso (parcial) se incorpora desde las tablas diarias ya descargadas:
@@ -2130,7 +2329,14 @@ def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
                      f"(embalses {fila_cur.get('Embalses_Pct', float('nan')):.1f} %, aportes "
                      f"{fila_cur.get('Aportes_Pct', float('nan')):.1f} %, precio "
                      f"{fila_cur.get('Precio_Ponderado_COP', float('nan')):,.0f} COP/kWh)")
-    hitos("Composición de tablas analíticas y v3/v4…", 0.80, "V4")
+    calidad = validar_tablas_analiticas({
+        "gen": gen, "sistema": sistema, "costo_marginal": cm, "embalses": emb, "aportes": apo_energia,
+        "aportes_pct": apo_pct, "emisiones": emis, "cen_recurso": cen_recurso, "resumen": resumen})
+    hitos(f"Validación de tablas analíticas (celda 61 del notebook): {len(calidad)} tablas revisadas · "
+          f"{int((calidad['fuera_rango'] > 0).sum()) if not calidad.empty else 0} fuera de rango · "
+          f"{int((calidad['nulos_valor'] > 0).sum()) if not calidad.empty else 0} con nulos "
+          f"estructurales (planta/hora que no reporta)", 0.79, "V3", celda=61)
+    hitos("Composición de tablas analíticas y v3/v4…", 0.80, "V4", celda=(120, 212))
     n34 = descargar_nino34(forzar=(modo == "api"))
     nino_df = anadir_fase_operativa(nino_df, n34)
     eventos = detectar_eventos_enso(nino_df) if nino_df is not None and not nino_df.empty \
@@ -2156,7 +2362,13 @@ def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
             if "Precio_Ponderado_COP_kWh" in resumen else None
         extras_cur["Embalses_Pct"] = float(resumen["Embalses_Pct"].mean()) if "Embalses_Pct" in resumen else None
         extras_cur["Aportes_Pct"] = float(resumen["Aportes_Pct"].mean()) if "Aportes_Pct" in resumen else None
-    hitos("Listo: ctx completo con las tablas de las 42 figuras", 1.0, "OK")
+    # v4 c203: impacto por episodio ENSO como tabla (sin figura; la figura se retiró a pedido del autor)
+    v4_tabla_impacto = tabla_impacto_eventos_v4({"v4_serie": v4_serie, "cruce_v4": cruce_v4,
+                                                 "nino": nino_df, "nino_eventos": eventos})
+    if not v4_tabla_impacto.empty:
+        hitos(f"v4 c203 · impacto por episodio ENSO: {len(v4_tabla_impacto)} eventos con Δ% vs "
+              f"régimen neutral", 0.98, "V4")
+    hitos(f"Listo: ctx completo con las tablas de las {len(FIGURES)} figuras", 1.0, "OK")
 
     linaje = [{"métrica": r["metrica"], "metric_id": r["metric_id"], "entidad": r["entity"],
                "filas": r["filas"], "origen": r.get("origen", ""), "nota": r.get("nota", ""),
@@ -2164,10 +2376,12 @@ def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
               for r in res.values()]
     cat_por_codigo = (dim.set_index("Codigo_Planta").to_dict("index") if not dim.empty else {})
     # la "firma" identifica el estado de datos con el que se construyó cada figura (ver figura_cacheada)
-    firma = (f"{_hoy():%Y%m%d}|{dias}|{modo}|"
+    firma = (f"{_hoy():%Y%m%d}|{dias}|{modo}|prov={'1' if incluir_provisionales else '0'}|"
              + ",".join(f"{k}={int(v)}" for k, v in sorted(opciones.items())))
     return {
         "ini": ini, "fin": fin, "dias": dias, "modo": modo, "_firma": firma,
+        "fin_efectiva": fin_efectiva, "dias_provisionales": prov_dias,
+        "incluir_provisionales": bool(incluir_provisionales),
         "raw": {k: v for k, v in res.items()},
         "linaje": pd.DataFrame(linaje),
         "dim_plantas": dim, "catalogo_agentes": res.get("ListadoAgentes", {}).get("df", pd.DataFrame()),
@@ -2183,7 +2397,7 @@ def construir_contexto(dias: int, opciones: dict[str, bool], modo: str = "auto",
         "fp": fp, "correlaciones": correlaciones, "hallazgos": hallazgos,
         "factor_emision_dia": fe_dia, "notas_emisiones": contexto_emisiones,
         "nino": nino_df, "nino_estado": nino_res.get("estado"), "nino_eventos": eventos,
-        "impacto": impacto, "nino34": n34,
+        "impacto": impacto, "nino34": n34, "_v4_tabla_impacto": v4_tabla_impacto, "calidad": calidad,
         "nino_nota": nino_res.get("nota", ""), "v4_serie": v4_serie, "extras_cur": extras_cur,
         "generado": dt.datetime.now().isoformat(timespec="seconds"),
     }
@@ -2349,7 +2563,7 @@ def _eje_ventana(fig: go.Figure, ctx: dict, meses: int | None = None) -> go.Figu
     try:
         if ctx.get("historial_completo"):
             return fig
-        fin = pd.to_datetime(str(ctx["fin"])) + pd.Timedelta(days=1)
+        fin = pd.to_datetime(str(ctx.get("fin_efectiva") or ctx["fin"])) + pd.Timedelta(days=1)
         ini = fin - pd.DateOffset(months=meses) if meses else pd.to_datetime(str(ctx["ini"]))
         if ini >= fin:
             ini = fin - pd.DateOffset(days=45)
@@ -2362,7 +2576,11 @@ def _eje_ventana(fig: go.Figure, ctx: dict, meses: int | None = None) -> go.Figu
                 vals = x.to_list() if isinstance(x, pd.Series) else list(x)
             except Exception:                                     # noqa: BLE001
                 continue
-            ts = pd.to_datetime(pd.Series(vals), errors="coerce").dropna()
+            if all(re.fullmatch(r"[Hh]\d{1,2}|\d{1,2}", str(v)) for v in vals[:8] if str(v)):
+                continue                                   # eje horario categórico (H01..H24): no es fecha
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)   # dateutil no infiere formatos mixtos
+                ts = pd.to_datetime(pd.Series(vals), errors="coerce").dropna()
             if not ts.empty and ts.max() >= pd.Timestamp("1990-01-01"):
                 fechap = True
                 break
@@ -2388,6 +2606,15 @@ def _mes_es(periodo: Any) -> str:
         return f"{_MESES_ES[per.month - 1]} de {per.year}"
     except Exception:                                             # noqa: BLE001
         return str(periodo)
+
+
+def _fecha_es(fecha: Any) -> str:
+    """`2026-08-26` → `26 de agosto de 2026` (el `strftime('%B')` de Python da el mes en inglés)."""
+    try:
+        t = pd.to_datetime(str(fecha))
+        return f"{t.day} de {_MESES_ES[t.month - 1]} de {t.year}"
+    except Exception:                                             # noqa: BLE001
+        return str(fecha)
 
 
 def _coma(x: Any, dec: int = 1, signo: bool = True) -> str:
@@ -2774,6 +3001,161 @@ def fig_08_aportes_historico(ctx: dict) -> dict | None:
         "construir_nino_mensual + AporEner/CapEfecNeta (XM)" if d is not None else "")}
 
 
+# --- constantes del bloque `graficar_perfil_horario_precios` (celdas 52 y 84 del notebook) -------
+EFICIENCIA_RT_SAEB = float(os.environ.get("APP_MANUEL_ETA_RT", "0.87"))   # ida-vuelta batería
+HORAS_PICO_NB = (18, 22)      # el notebook usa 18-22; la app operativa usa HORAS_PICO=(17,22)
+HORAS_VALLE_NB = (1, 6)
+
+
+def fig_v2_05b_precio_horario_saeb(ctx: dict) -> dict | None:
+    """Espejo fiel de `graficar_perfil_horario_precios` (celdas 84-85): boxplot horario del precio
+    + spreads bruto y ajustado por eficiencia de ida-vuelta, los insumos exploratorios del SAEB.
+
+    El notebook devuelve `(fig, kpis)`; aquí la figura va a Plotly y los KPIs quedan en
+    `ctx['kpis_saeb']` para que la pestaña de costos los pueda citar en texto.
+    """
+    d = ctx.get("sistema", pd.DataFrame())
+    col_precio = next((x for x in ("Precio_Bolsa_COP_kWh", "Costo_Marginal_COP_kWh")
+                       if d is not None and not d.empty and x in d.columns), None)
+    if d is None or d.empty or col_precio is None:
+        return None
+    dd = d[["Fecha", "Hora", col_precio]].copy()
+    dd[col_precio] = pd.to_numeric(dd[col_precio], errors="coerce")
+    dd["Hora"] = pd.to_numeric(dd["Hora"], errors="coerce")
+    dd = dd.dropna(subset=["Hora", col_precio])
+    if dd.empty:
+        return None
+    dd["Hora"] = dd["Hora"].astype(int)
+    fig = _fig(ctx, 430)
+    horas = sorted(dd["Hora"].unique().tolist())
+    for h in horas:
+        v = dd.loc[dd["Hora"] == h, col_precio].to_numpy(dtype="float64")
+        if v.size < 2:
+            continue
+        color = ("#C62828" if HORAS_PICO_NB[0] <= h <= HORAS_PICO_NB[1]
+                 else ("#1976D2" if HORAS_VALLE_NB[0] <= h <= HORAS_VALLE_NB[1] else "#90A4AE"))
+        fig.add_trace(go.Box(y=v, x=[f"H{h:02d}"] * v.size, name=f"H{h:02d}", legendgroup="box",
+                             showlegend=False, marker_color=color, boxpoints="outliers",
+                             jitter=0.25, hovertemplate=f"H{h:02d}" + " · %{y:,.0f} COP/kWh<extra></extra>"))
+    pico = dd.loc[dd["Hora"].between(*HORAS_PICO_NB), col_precio]
+    valle = dd.loc[dd["Hora"].between(*HORAS_VALLE_NB), col_precio]
+    p_pico = float(pico.mean()) if len(pico) else float("nan")
+    p_valle = float(valle.mean()) if len(valle) else float("nan")
+    spread_bruto = p_pico - p_valle
+    spread_neto = p_pico - p_valle / EFICIENCIA_RT_SAEB          # fórmula literal del notebook
+    kpis = {"precio_pico_prom": p_pico, "precio_valle_prom": p_valle,
+            "spread_bruto_COP_kWh": spread_bruto,
+            "spread_ajustado_eficiencia_COP_kWh": spread_neto,
+            "eficiencia_rt_referencia": EFICIENCIA_RT_SAEB,
+            "horas_pico": HORAS_PICO_NB, "horas_valle": HORAS_VALLE_NB,
+            "fuente_precio": col_precio}
+    ctx["kpis_saeb"] = kpis
+    if np.isfinite(p_pico):
+        fig.add_hline(y=p_pico, line=dict(color="#C62828", dash="dot", width=1.5), opacity=0.8,
+                      annotation_text=f"pico {p_pico:,.0f}", annotation_font_size=9)
+    if np.isfinite(p_valle):
+        fig.add_hline(y=p_valle, line=dict(color="#1976D2", dash="dot", width=1.5), opacity=0.8,
+                      annotation_text=f"valle {p_valle:,.0f}", annotation_font_size=9)
+    fig.update_layout(yaxis_title=f"{col_precio} (COP/kWh)",
+                      xaxis_title="Hora XM (H01 = 00:00-01:00) · rojo = pico 18-22, azul = valle 1-6",
+                      title_text="Distribución horaria del precio — valle (azul) y pico (rojo), con el "
+                                 "spread que paga un almacenamiento",
+                      title_font_size=13, yaxis=dict(tickformat=",.0f"), margin=dict(b=78))
+    _eje_ventana(fig, ctx)          # el eje X aquí es categórico (H01..H24): se autocentra
+    return {"fig": fig, "leyenda": _leyenda(
+        "Celdas 84-85 del notebook (`fig_v2_05`): caja-bigote horario del precio y spread pico-valle",
+        f"Por cada hora de la ventana se dibuja la caja de los precios observados (sin atípicos, como "
+        f"en el notebook). Fuente del precio: `{col_precio}`. Encima, las dos medias de referencia: pico "
+        f"{p_pico:,.0f} y valle {p_valle:,.0f} COP/kWh. El spread bruto vale {spread_bruto:,.0f} COP/kWh "
+        f"y el ajustado por eficiencia de ida-y-vuelta (η = {EFICIENCIA_RT_SAEB:.2f}, constante "
+        f"`EFICIENCIA_RT_SAEB` del notebook, configurable con `APP_MANUEL_ETA_RT`) vale {spread_neto:,.0f} "
+        "COP/kWh con la fórmula literal del cuaderno: `pico − valle/η`.",
+        "Un almacenamiento (SAEB/bombéo) solo se paga si el spread ajustado supera su costo variable de "
+        "operación: con este número se decide si el arbitraje horario es real o si el proyecto depende de "
+        "la prima de capacidad. La caja también dice con qué frecuencia el pico es caro de verdad: si el "
+        "bigote inferior del pico no llega al promedio del valle, el arbitraje es estructural y no "
+        "accidental.",
+        "En El Niño el spread se abre por arriba: el valle sube (menos agua, hidro reservando) y el pico "
+        "sube más (térmica cara en la noche). Un spread que pasa de ~60 a >120 COP/kWh dentro de la "
+        "ventana es la señal temprana de tensión, antes de que se vea en el promedio diario.",
+        f"{col_precio} (PrecBolsNaci/CostMargDesp) · {len(dd):,} observaciones-hora · {len(horas)} horas · "
+        "η_rt 0,87 del notebook")}
+
+
+def fig_v2_04_precio_pares(ctx: dict) -> dict | None:
+    """Espejo de `graficar_correlacion_separada` (celdas 76-80): scatter individual precio vs X.
+
+    El notebook dibujaba un panel por par (precio vs participación térmica, precio vs embalses,
+    precio vs aportes) con tendencia y `r`; aquí van en una sola fila de 3 para que se comparen
+    a ojo. `r` es Pearson sobre los días de la ventana y la recta es mínimos cuadrados (grado 1),
+    igual que `_configurar_scatter_correlacion`.
+    """
+    r = ctx.get("resumen", pd.DataFrame())
+    if r is None or r.empty:
+        return None
+    col_y = next((x for x in ("Precio_Ponderado_COP_kWh", "Precio_Prom_COP") if x in r.columns), None)
+    if col_y is None:
+        return None
+    pares = [("Participacion_Termica_pct", "Participación térmica (%)", "#7f7f7f"),
+             ("Embalses_Pct", "Nivel de embalses (%)", "#1565c0"),
+             ("Aportes_Pct", "Aportes (% de la media)", "#2e7d32")]
+    pares = [x for x in pares if x[0] in r.columns]
+    if not pares:
+        return None
+    fig = make_subplots(rows=1, cols=len(pares),
+                        subplot_titles=[f"vs {t}" for _c, t, _k in pares])
+    rs, notas = [], []
+    for i, (col, titulo, color) in enumerate(pares, start=1):
+        d = r[[col, col_y]].apply(pd.to_numeric, errors="coerce").dropna()
+        if len(d) < 4:
+            continue
+        x, y = d[col].to_numpy(dtype="float64"), d[col_y].to_numpy(dtype="float64")
+        fig.add_trace(go.Scatter(x=x, y=y, mode="markers", name=titulo, legendgroup=f"p{i}",
+                                 marker=dict(color=color, size=8, opacity=.75,
+                                             line=dict(color="white", width=.6)),
+                                 hovertemplate=f"{titulo} %{{x:,.1f}}<br>precio %{{y:,.0f}} COP/kWh"
+                                               "<extra></extra>"), row=1, col=i)
+        if np.isfinite(x).all() and float(np.std(x)) > 0:
+            b1, b0 = np.polyfit(x, y, 1)
+            xs = np.linspace(float(x.min()), float(x.max()), 20)
+            fig.add_trace(go.Scatter(x=xs, y=b0 + b1 * xs, mode="lines", showlegend=False,
+                                     legendgroup=f"p{i}", line=dict(color=ROJO, width=2, dash="dash")),
+                          row=1, col=i)
+            pear = float(np.corrcoef(x, y)[0, 1])
+        else:
+            pear = float("nan")
+        rs.append((titulo, pear, len(d)))
+        notas.append(f"{titulo}: r = {pear:+.2f} (n={len(d)})")
+    if not rs:
+        return None
+    fig.update_layout(height=360, margin=dict(t=74, b=64),
+                      title_text="Precio de bolsa contra las tres variables que lo explican — "
+                                 "lectura individual de cada par",
+                      title_font_size=13, showlegend=False,
+                      annotations=[dict(text="Análisis exploratorio; correlación no implica causalidad.",
+                                        xref="paper", yref="paper", x=0.5, y=-0.14, showarrow=False,
+                                        font=dict(size=9, color="#546E7A"))])
+    for i in range(1, len(pares) + 1):
+        fig.update_xaxes(title_text=pares[i - 1][1], row=1, col=i, showgrid=True, gridwidth=.5)
+        fig.update_yaxes(title_text="COP/kWh" if i == 1 else "", row=1, col=i, showgrid=True,
+                         gridwidth=.5, tickformat=",.0f")
+    mejor = max(rs, key=lambda t: abs(t[1]) if np.isfinite(t[1]) else -1)
+    return {"fig": fig, "leyenda": _leyenda(
+        "Celdas 76-80 del notebook (`fig_v2_04_1`/`fig_v2_04_2`): cada par en su propio scatter",
+        "Tres nubes de puntos diarias con su recta de mínimos cuadrados y su r de Pearson. La matriz "
+        "de correlaciones dice *cuánto*; estos paneles dicen *cómo* (lineal, con umbral, o plano). "
+        + " · ".join(notas),
+        f"El par con más fuerza en esta ventana es «{mejor[0]}» (r = {mejor[1]:+.2f}): es la variable "
+        "que conviene monitoriar para anticipar la factura. Si el precio sube con la participación "
+        "térmica pero la nube se curva hacia arriba al final, el costo no es lineal: estás entrando en "
+        "horas de escasez, donde un MW adicional vale 10-50× más.",
+        "En El Niño la nube «embalses → precio» se inclina hacia abajo a la izquierda (embalses bajos y "
+        "precio alto) y la «térmica → precio» se aprieta: la dispersión que *desaparece* es la señal de "
+        "que el mercado ya descuenta la sequía.",
+        "resumen_diario (Demanda · Precio_Ponderado · Participación térmica · Embalses · Aportes) · "
+        f"{len(r)} días")}
+
+
 def fig_09_heatmap_precio_hora(ctx: dict) -> dict | None:
     s = ctx["sistema"]
     if s.empty or "Costo_Marginal_COP_kWh" not in s:
@@ -2853,6 +3235,89 @@ def fig_v3_01_cen_margen(ctx: dict) -> dict | None:
         "El Niño ataca dos veces: baja la CEN hidráulica (menos agua) y sube la demanda (sequía/calor); "
         "el margen se comprime por los dos extremos.",
         "CapEfecNeta/Recurso + DemaMaxPot/Sistema (rezago ~2-6 semanas en esta última)")}
+
+
+def fig_v3_01b_capacidad_composicion(ctx: dict) -> dict | None:
+    """Espejo fiel de `graficar_capacidad_composicion` (celda 131, `fig_v3_01` del notebook v3).
+
+    Panel A: CEN media por tecnología con su participación y el conteo de recursos.
+    Panel B: evolución diaria de la CEN apilada por tecnología. Mismas fórmulas que el cuaderno
+    (media de `Potencia_Confiable_kW/1e3` por día y tecnología).
+    """
+    cap = ctx.get("cen_recurso", pd.DataFrame())
+    if cap is None or cap.empty:
+        return None
+    dim = ctx.get("dim_plantas", pd.DataFrame())
+    d = cap.copy()
+    if "Tecnologia" not in d.columns and dim is not None and not dim.empty \
+            and "Tecnologia" in dim and "Codigo_Planta" in d.columns:
+        d = d.merge(dim[["Codigo_Planta", "Tecnologia"]].drop_duplicates("Codigo_Planta"),
+                    on="Codigo_Planta", how="left")
+    if "Tecnologia" not in d.columns:
+        return None
+    d["Tecnologia"] = d["Tecnologia"].fillna("SIN CATALOGAR").astype(str).str.upper()
+    d["Fecha"] = pd.to_datetime(d["Fecha"], errors="coerce")
+    col = next((x for x in ("Potencia_Confiable_kW", "CEN_kW", "Capacidad_kW") if x in d.columns), None)
+    if col is None:
+        return None
+    d[col] = pd.to_numeric(d[col], errors="coerce")
+    d = d.dropna(subset=["Fecha", col])
+    if d.empty:
+        return None
+    diario = d.pivot_table(index="Fecha", columns="Tecnologia", values=col, aggfunc="sum",
+                           fill_value=0.0) / 1e3            # MW por día × tecnología
+    res = pd.DataFrame({
+        "CEN_MW_medio": diario.mean(),
+        "Recursos": d.groupby("Tecnologia")["Codigo_Planta"].nunique() if "Codigo_Planta" in d else 0,
+    }).sort_values("CEN_MW_medio")
+    if res.empty:
+        return None
+    res["Participacion_pct"] = 100 * res["CEN_MW_medio"] / float(res["CEN_MW_medio"].sum() or np.nan)
+    fig = make_subplots(rows=1, cols=2, column_widths=[0.42, 0.58],
+                        subplot_titles=("CEN media por tecnología", "Evolución diaria de la CEN (MW)"))
+    for tec in res.index:
+        color = color_tecnologia(str(tec))
+        fig.add_trace(go.Bar(y=[str(tec)], x=[float(res.loc[tec, "CEN_MW_medio"])], orientation="h",
+                             name=str(tec), marker_color=color, legendgroup=str(tec), showlegend=False,
+                             customdata=[[float(res.loc[tec, "Participacion_pct"]),
+                                          int(res.loc[tec, "Recursos"] or 0)]],
+                             hovertemplate=f"{tec}: %{{x:,.0f}} MW · %{{customdata[0]:.1f}} % · "
+                                           "n=%{customdata[1]}<extra></extra>"), row=1, col=1)
+        fig.add_trace(go.Scatter(x=diario.index, y=diario[tec], name=str(tec), stackgroup="one",
+                                 line=dict(width=.6, color=color), legendgroup=str(tec),
+                                 hovertemplate=f"{tec}: %{{y:,.0f}} MW<extra></extra>"), row=1, col=2)
+    maxmo = float(res["CEN_MW_medio"].max())
+    for i, tec in enumerate(res.index):
+        fig.add_annotation(text=f"{res.loc[tec, 'CEN_MW_medio']:,.0f} MW ({res.loc[tec, 'Participacion_pct']:.1f} %)",
+                           x=maxmo * 1.02, y=str(tec), xanchor="left", showarrow=False, font=dict(size=8.5),
+                           xref="x", yref="y")
+    fig.update_layout(height=430, margin=dict(t=70, b=58),
+                      title_text="De qué está hecho el parque: CEN efectiva neta por tecnología y su "
+                                 "evolución diaria",
+                      title_font_size=13, legend=dict(orientation="h", y=1.11, x=0, font=dict(size=9)),
+                      barmode="stack")
+    fig.update_xaxes(range=[0, maxmo * 1.42], tickformat=",.0f", title_text="CEN media (MW)", row=1, col=1)
+    fig.update_yaxes(title_text="", row=1, col=1)
+    fig.update_yaxes(title_text="MW", row=1, col=2, tickformat=",.0f")
+    _eje_ventana(fig, ctx)
+    hid = sum(float(res.loc[t, "Participacion_pct"]) for t in res.index if "HIDR" in t)
+    term = sum(float(res.loc[t, "Participacion_pct"]) for t in res.index
+               if any(k in t for k in ("TERM", "CARB", "GAS")))
+    var = float(diario.sum(axis=1).pct_change().abs().max() * 100) if len(diario) > 1 else 0.0
+    return {"fig": fig, "leyenda": _leyenda(
+        "Celda 131 del notebook (`fig_v3_01`): composición y evolución de la CEN del SIN",
+        "Izquierda: los MW efectivos netos medios de cada tecnología en la ventana, con su % del total "
+        "y cuántos recursos aporta (etiqueta al lado de la barra, como en el cuaderno). Derecha: la suma "
+        "apilada por día, para ver si la capacidad disponible se mueve (mantenimientos, fuera de "
+        f"servicio, reposición estacional). La CEN total varió hasta {var:.1f} % de un día para otro.",
+        f"Con {hid:.0f} % hídrico y {term:.0f} % térmico de la CEN, la exposición del sistema a una "
+        "sequía se lee aquí antes que en el precio: si la franja térmica es la que crece en los días "
+        "secos, tu tarifa está indexada al combustible. Un parque con solar/eólica crecientes amortigua "
+        "el golpe de la hidro, pero no cubre la noche.",
+        "En El Niño la hidro pierde *energía*, no *capacidad*: por eso este gráfico se ve plano mientras "
+        "el factor de planta (celda 139) se desploma. La mezcla de capacidad que ves aquí es el techo de "
+        "lo que el Niño puede ajustar; el resto lo pone el despacho térmico y su CO₂.",
+        "CapEfecNeta/Recurso × ListadoRecursos · " + f"{len(diario)} días × {len(res)} tecnologías")}
 
 
 def fig_v3_02_fp_tecnologia(ctx: dict) -> dict | None:
@@ -2951,6 +3416,86 @@ def fig_v3_03_fp_plantas(ctx: dict) -> dict | None:
         "candidatas a revisión antes de firmarles un PPA de capacidad.",
         "En sequía las plantas térmicas con FP alto y CEN alta son las que sostienen el sistema; "
         "conócelas porque serán las que negocien el precio.", "FP mensual por planta")}
+
+
+def fig_v3_04b_heatmap_fp_diario(ctx: dict) -> dict | None:
+    """Espejo fiel de `graficar_heatmap_factor_planta_diario` (celda 139 del notebook, `fig_v3_04`).
+
+    FP diario del SIN por tecnología = 100 · ΣGWh(día,tec) / (CEN_MW(día,tec) · 24 h), con las
+    tecnologías ordenadas por FP promedio — exactamente la fórmula y el orden del notebook.
+    """
+    g = ctx.get("gen_enr", pd.DataFrame())
+    cap = ctx.get("cen_recurso", pd.DataFrame())
+    if g is None or g.empty or cap is None or cap.empty:
+        return None
+    if "Tecnologia" not in g.columns:
+        return None
+    dim = ctx.get("dim_plantas", pd.DataFrame())
+    cap = cap.copy()
+    if "Tecnologia" not in cap.columns and "Codigo_Planta" in cap.columns \
+            and dim is not None and not dim.empty and "Tecnologia" in dim:
+        cap = cap.merge(dim[["Codigo_Planta", "Tecnologia"]].drop_duplicates("Codigo_Planta"),
+                        on="Codigo_Planta", how="left")
+    if "Tecnologia" not in cap.columns:
+        cap["Tecnologia"] = "TODAS"
+    cap["Tecnologia"] = cap["Tecnologia"].fillna("SIN CATALOGAR").astype(str).str.upper()
+    gg = g.copy()
+    gg["Fecha"] = pd.to_datetime(gg["Fecha"], errors="coerce")
+    cap["Fecha"] = pd.to_datetime(cap["Fecha"], errors="coerce")
+    col_cap = next((x for x in ("Potencia_Confiable_kW", "CEN_kW", "Capacidad_kW") if x in cap), None)
+    if col_cap is None or "Generacion_kWh" not in gg:
+        return None
+    gen_dia = (gg.dropna(subset=["Fecha"]).groupby(["Fecha", "Tecnologia"])["Generacion_kWh"]
+               .sum(min_count=1).unstack() / 1e3)                      # MWh como en el notebook
+    cen_dia = (cap.dropna(subset=["Fecha"]).pivot_table(
+        index="Fecha", columns="Tecnologia", values=col_cap, aggfunc="sum", fill_value=0.0) / 1e3)
+    tec = [t for t in gen_dia.columns if t in cen_dia.columns]
+    if not tec or gen_dia.empty:
+        return None
+    fp = 100.0 * gen_dia[tec] / (cen_dia[tec].replace(0, np.nan) * 24.0)
+    fp = fp.dropna(how="all", axis=0).dropna(how="all", axis=1)
+    if fp.empty:
+        return None
+    orden = fp.mean().sort_values(ascending=False).index
+    fp = fp[orden]
+    dias = [f"{pd.Timestamp(d):%d %b}" for d in fp.index]
+    z = fp.T.reindex(list(orden)).values.astype(float)                  # filas = tecnología, cols = día
+    fig = _fig(ctx, max(320, 26 * len(orden) + 170))
+    fig.add_trace(go.Heatmap(z=z, x=dias, y=list(orden), name="FP %", colorscale="YlGnBu",
+                             zmin=0, zmax=100, colorbar=dict(title="FP %"),
+                             xgap=0.6, ygap=0.6, showscale=True,
+                             hovertemplate="%{y} · %{x}<br>FP %{z:.1f} %<extra></extra>"))
+    if len(dias) <= 16:                                   # anotación dentro de la celda, como en el notebook
+        for iy, tec in enumerate(orden):
+            for ix in range(len(dias)):
+                val = z[iy][ix]
+                if np.isfinite(val):
+                    fig.add_annotation(x=dias[ix], y=tec, text=f"{val:.0f}", showarrow=False,
+                                       font=dict(size=8, color=("white" if val > 62 else "#111")))
+    fig.update_layout(xaxis_title="Día (la ventana bajo evaluación)", yaxis_title="",
+                      title_text="Factor de planta diario del SIN por tecnología — "
+                                 "generación real ÷ (CEN del día × 24 h)",
+                      title_font_size=13, yaxis=dict(automargin=True))
+    _eje_ventana(fig, ctx)
+    pico = float(np.nanmax(z)) if z.size else float("nan")
+    bajo = float(np.nanmin(z)) if z.size else float("nan")
+    peor_tec = str(orden[-1]) if len(orden) else "—"
+    mejor_tec = str(orden[0]) if len(orden) else "—"
+    return {"fig": fig, "leyenda": _leyenda(
+        "Celda 139 del notebook (`fig_v3_04`): mapa de calor del factor de planta diario",
+        "Cada celda es un día × tecnología: GWh generados ese día divididos por la energía teórica "
+        "de esa tecnología ese día (CEN efectiva × 24 h), en %. Se ve si las plantas trabajan cerca de "
+        "su máximo o arrastran restricciones/fuera de servicio. Escala fija 0-100 % para poder comparar "
+        "días entre sí; las tecnologías van ordenadas de mayor a menor FP promedio.",
+        f"FP máximo {pico:.0f} % y mínimo {bajo:.0f} % en la ventana. La tecnología con el FP más alto "
+        f"es {mejor_tec} (está al límite: cualquier mantenimiento duele) y la más holgada es "
+        f"{peor_tec}. Un día oscuro en toda la fila de térmica = despacho por debajo de lo que podrías "
+        "pagar; un día claro = estás comprando energía cara y cara también en CO₂.",
+        "En El Niño la fila HÍDRICA se apaga en los días secos y las filas TÉRMICA/CARBÓN se encienden: "
+        "ese desplazamiento en el mapa es la foto del mecanismo de transmisión, y anticipa el precio. "
+        "Solar con FP plano y bajo en episodio ENSO = menos amortiguación de la que promete su CEN.",
+        "Gene_Sistema/Gene_Recurso ⊕ CapEfecNeta/Recurso · "
+        f"{len(dias)} días × {len(orden)} tecnologías")}
 
 
 def fig_v3_04_costo_distribucion(ctx: dict) -> dict | None:
@@ -4599,108 +5144,37 @@ def v4_mensual_para_enso(ctx: dict) -> pd.DataFrame:
     return out.reset_index(drop=True)
 
 
-def fig_v4_06_impacto_enso_v4(ctx: dict) -> dict | None:
-    """`graficar_impacto_enso_v4` (v4 c14): dispersión ONI↔margen/costo + correlaciones rezagadas 0-12 m."""
-    d = v4_mensual_para_enso(ctx)
-    if d.empty or "ONI" not in d or "Costo_Marginal_COP_kWh" not in d:
-        return None
-    d["ts"] = pd.PeriodIndex(d["Mes"].astype(str), freq="M").to_timestamp()
-    for c in ("Margen_pct_mean", "Margen_pct_min", "Costo_Marginal_COP_kWh", "Aportes_Pct"):
-        if c in d:
-            d[c] = pd.to_numeric(d[c], errors="coerce")
-    d = d.dropna(subset=["ONI"]).reset_index(drop=True)
-    if len(d) < 6:
-        return None
-    paneles = [("Margen_pct_mean", "ONI vs margen disponible medio", "Margen (%)", VERDE),
-               ("Margen_pct_min", "ONI vs la hora más tensa de cada mes", "Margen mínimo (%)", "#b71c1c"),
-               ("Costo_Marginal_COP_kWh", "ONI vs costo marginal", "Costo (COP/kWh)", "#8c564b"),
-               ("Aportes_Pct", "ONI vs aportes hídricos", "Aportes (% media)", AZUL)]
-    fig = make_subplots(rows=2, cols=2, horizontal_spacing=0.16, vertical_spacing=0.20,
-                        subplot_titles=[t for c, t, *_ in paneles if c in d])
-    lecturas: list[str] = []
-    j = 0
-    for col, titulo, ylab, color in paneles:
-        if col not in d.columns:
-            continue
-        j += 1
-        fila, columna = divmod(j - 1, 2)
-        parej = d[["ONI", col, "ts"]].dropna()
-        if len(parej) < 6 or parej[col].nunique() < 3:
-            continue
-        r = float(np.corrcoef(parej["ONI"], parej[col])[0, 1])
-        b, a = np.polyfit(parej["ONI"], parej[col], 1)
-        fig.add_trace(go.Scatter(x=parej["ONI"], y=parej[col], mode="markers", name=titulo,
-                                 marker=dict(color=color, size=7, opacity=0.75,
-                                             line=dict(color="white", width=0.6)),
-                                 customdata=parej["ts"].dt.strftime("%b-%Y"),
-                                 hovertemplate="%{customdata} · ONI %{x:+.2f} → %{y:,.0f}<extra></extra>"),
-                      row=fila + 1, col=columna + 1)
-        xs = np.linspace(float(parej["ONI"].min()), float(parej["ONI"].max()), 30)
-        fig.add_trace(go.Scatter(x=xs, y=a + b * xs, mode="lines", showlegend=False,
-                                 line=dict(color="#333", width=1.6, dash="dash"),
-                                 hovertemplate=f"pendiente {b:,.0f}<extra></extra>"),
-                      row=fila + 1, col=columna + 1)
-        fig.add_vline(x=0.5, row=fila + 1, col=columna + 1, line=dict(color=ROJO, width=1, dash="dot"))
-        fig.add_annotation(row=fila + 1, col=columna + 1, xref="paper", yref="paper", x=0.03, y=0.97,
-                           text=f"r = {r:+.2f} · n = {len(parej)}", showarrow=False, font=dict(size=10),
-                           bgcolor="rgba(255,255,255,.88)")
-        lecturas.append(f"{titulo}: r={r:+.2f} (pendiente {b:,.1f} por °C)")
-    # Panel de rezagos: corr(ONI_t, variable_{t+k}) para k=0..12
-    rez: dict[str, list[float]] = {}
-    for col, nombre in (("Margen_pct_mean", "Margen medio"), ("Costo_Marginal_COP_kWh", "Costo marginal"),
-                        ("Aportes_Pct", "Aportes")):
-        if col not in d.columns or d[col].notna().sum() < 8:
-            continue
-        vals = []
-        for k in range(13):
-            pr = pd.DataFrame({"oni": d["ONI"], "y": d[col].shift(-k)}).dropna()
-            vals.append(float(np.corrcoef(pr["oni"], pr["y"])[0, 1]) if len(pr) > 3 else float("nan"))
-        rez[nombre] = vals
-    if rez and j + 1 <= 4:
-        fila, columna = divmod(j, 2)
-        for nombre, vals in rez.items():
-            fig.add_trace(go.Bar(x=[f"+{k}" for k in range(13)], y=vals, name=f"r {nombre}",
-                                 hovertemplate=f"{nombre} · lag %{{x}} m · r=%{{y:.2f}}<extra></extra>"),
-                          row=fila + 1, col=columna + 1)
-        fig.update_xaxes(title_text="Rezago k (meses después del ONI)", row=fila + 1, col=columna + 1)
-        fig.update_yaxes(title_text="Pearson r", range=[-1, 1], row=fila + 1, col=columna + 1)
-    fig.update_xaxes(title_text="ONI (°C)")
-    for r in (1, 2):
-        fig.update_yaxes(title_text=None, row=r, col=2)
-    fig.update_layout(height=640, legend=dict(orientation="v", x=1.0, y=1),
-                      title_text=f"Impacto ENSO sobre margen, costo y aportes · {len(d)} meses "
-                                 "(2016 → hoy)", title_font_size=13)
-    mejor = ""
-    for nombre, vals in rez.items():
-        if vals and np.isfinite(np.nanmax(np.abs(vals))):
-            k = int(np.nanargmax(np.abs(vals)))
-            mejor += f" · {nombre} máximo en +{k}m"
-    return {"fig": fig, "leyenda": _leyenda(
-        "Cuantificación del impacto ENSO (fig_v4_06): dispersión con tendencia y rezagos 0-12 meses",
-        f"Cada panel correlaciona el ONI mensual con una variable del sistema; el panel de rezagos usa "
-        f"corr(ONI_t, variable_t+k) para k=0..12. Base: {len(d)} meses "
-        f"({'semilla v4_mensual' if isinstance(ctx.get('v4_serie'), pd.DataFrame) and not ctx['v4_serie'].empty else 'serie local de la ventana'}"
-        " + ONI NOAA).",
-        (" · ".join(lecturas[:3]) if lecturas else "Pocos meses solapados para ajustar las rectas.")
-        + (("  —  mejor rezago:" + mejor) if mejor else ""),
-        "El rezago es tu horizonte de planeación: si el costo responde máximo a +2 meses, el ONI que "
-        "NOAA publique en septiembre ya te está describiendo el trimestre noviembre-enero, y ahí es "
-        "donde se compran los PPA y se programa el mantenimiento.",
-        "v4_mensual ⊕ cruce_diario_v4 + ONI NOAA CPC (mes a mes)")}
+def _num(v: object, defecto: float = float("nan")) -> float:
+    """Escalares posiblemente ausentes/None → float sin romper la tabla."""
+    try:
+        f = float(pd.to_numeric(pd.Series([v]), errors="coerce").iloc[0])
+    except Exception:                                             # noqa: BLE001
+        return defecto
+    return f if np.isfinite(f) else defecto
 
 
-def fig_v4_15_delta_por_evento(ctx: dict) -> dict | None:
-    """`v4 c15` (tabla de impacto por evento) dibujado: Δ% de cada variable vs régimen neutro."""
+def tabla_impacto_eventos_v4(ctx: dict) -> pd.DataFrame:
+    """`v4 c203` del notebook: impacto de cada episodio ENSO como Δ% frente al régimen Neutral.
+
+    Es la tabla que antes iba pegada a una figura; ahora es un cálculo propio de la app (y se ve
+    como tabla en 🔥 CO₂ y economía ENSO), porque el número —no la barra— es lo que se contrata.
+    Fórmula literal del notebook: Δ% = 100 · (media_meses_episodio − media_meses_Neutral) / media_Neutral,
+    con grupos de `clasificar_fase(ONI)` (±0,5 °C) y episodios de `detectar_eventos_enso` (≥5 meses),
+    tomando solo episodios con ≥2 meses traslapeando la base mensual.
+    """
     d = v4_mensual_para_enso(ctx)
     ev = ctx.get("nino_eventos", pd.DataFrame())
-    if d.empty or "Fase" not in d or not isinstance(ev, pd.DataFrame) or ev.empty:
-        return None
+    if d is None or d.empty or "Fase" not in d or not isinstance(ev, pd.DataFrame) or ev.empty:
+        return pd.DataFrame()
+    d = d.copy()
     d["ts"] = pd.PeriodIndex(d["Mes"].astype(str), freq="M").to_timestamp()
     metricas = [("Costo_Marginal_COP_kWh", "Costo marginal"), ("Margen_pct_mean", "Margen medio"),
                 ("Margen_pct_min", "Margen mínimo"), ("Aportes_Pct", "Aportes")]
-    metricas = [(c, t) for c, t in metricas if c in d.columns]
-    base = {c: float(pd.to_numeric(d.loc[d["Fase"] == "Neutral", c], errors="coerce").mean())
-            for c, _t in metricas}
+    metricas = [(cc, t) for cc, t in metricas if cc in d.columns]
+    if not metricas:
+        return pd.DataFrame()
+    base = {cc: float(pd.to_numeric(d.loc[d["Fase"] == "Neutral", cc], errors="coerce").mean())
+            for cc, _t in metricas}
     filas = []
     for _, e in ev.iterrows():
         t0 = pd.Period(str(e["Inicio"])[:7], freq="M").to_timestamp()
@@ -4709,52 +5183,20 @@ def fig_v4_15_delta_por_evento(ctx: dict) -> dict | None:
         if len(dentro) < 2:
             continue
         fila = {"Evento": f"{t0:%Y-%m}→{t1:%Y-%m}", "Fase": str(e.get("Fase", "")),
-                "Meses": len(dentro), "ONI pico": float(pd.to_numeric(pd.Series([e.get("ONI_pico")]),
-                                                                      errors="coerce").iloc[0])}
-        for c, t in metricas:
-            v = float(pd.to_numeric(dentro[c], errors="coerce").mean())
-            b = base.get(c, float("nan"))
+                "Meses": int(len(dentro)), "Meses_ini": f"{t0:%Y-%m}", "Meses_fin": f"{t1:%Y-%m}",
+                "ONI pico (°C)": _num(e.get("Pico_ONI", e.get("ONI_pico"))),
+                "ONI promedio (°C)": _num(e.get("ONI_promedio")),
+                "Duración (meses)": int(_num(e.get("Duración_meses"), 0) or 0),
+                "Clasificación": str(e.get("Intensidad", ""))}
+        for cc, t in metricas:
+            v = float(pd.to_numeric(dentro[cc], errors="coerce").mean())
+            b = base.get(cc, float("nan"))
             fila[t] = (100 * (v - b) / b) if b and np.isfinite(b) else float("nan")
         filas.append(fila)
     tabla = pd.DataFrame(filas)
     if tabla.empty:
-        return None
-    tabla = tabla.tail(14).reset_index(drop=True)          # los 14 episodios más recientes
-    fig = _fig(ctx, max(380, 30 * len(tabla) * max(1, len(metricas)) // 2 + 170))
-    colores = {"El Niño": ROJO, "La Niña": "#1565c0", "Neutral": "#9e9e9e"}
-    for i, (c, t) in enumerate(metricas):
-        fig.add_trace(go.Bar(x=tabla["Evento"], y=tabla[t], name=f"Δ {t}", offsetgroup=str(i),
-                             legendgroup=t,
-                             marker_color={"Costo marginal": "#8c564b", "Margen medio": VERDE,
-                                           "Margen mínimo": "#b71c1c", "Aportes": AZUL}.get(t, "#9aa0a6"),
-                             hovertemplate="%{x} · " + t + " %{y:+.0f} % vs neutrales<extra></extra>"))
-    fig.update_layout(barmode="group", xaxis_tickangle=-38,
-                      yaxis_title="Δ % respecto al promedio de meses neutrales",
-                      title_text="Cada episodio ENSO, en Δ% de costo / margen / aportes (v4 c15)",
-                      title_font_size=13, legend=dict(orientation="h", y=1.14, x=0))
-    ev_nino = tabla[tabla["Fase"].str.contains("Niño", na=False)]
-    lectura = ""
-    if len(ev_nino) and "Costo marginal" in ev_nino:
-        m = float(ev_nino["Costo marginal"].mean())
-        lectura = (f"En promedio, los {len(ev_nino)} episodios El Niño de la serie subieron el costo "
-                   f"marginal {m:+.0f} % sobre meses neutrales (y bajaron el margen "
-                   f"{float(ev_nino.get('Margen medio', pd.Series([0])).mean()):+.0f} %).")
-    ctx["_v4_tabla_impacto"] = tabla
-    return {"fig": fig, "leyenda": _leyenda(
-        "Tabla de impacto por evento (v4 c15) en versión barras agrupadas",
-        f"Periodo y grupos, explícitos: se toman los meses de la base mensual ENSO "
-        f"({len(d)} meses, 2015-01 → {d['Mes'].iloc[-1] if len(d) else '—'}) y se agrupan con "
-        f"`clasificar_fase` sobre el ONI (El Niño si ≥ +0,5 °C, La Niña si ≤ −0,5 °C, Neutral en el "
-        f"resto). Para cada episodio de `detectar_eventos_enso` (≥5 meses consecutivos sobre el umbral) "
-        f"se promedian costo marginal, margen medio, margen mínimo y aportes SÓLO dentro de sus meses "
-        f"[Inicio, Fin] y se resta/compara contra el promedio de TODOS los meses Neutral de ese mismo "
-        f"periodo base. Fórmula: Δ% = 100 · (media_episodio − media_neutral) / media_neutral. Se "
-        f"muestran {len(tabla)} episodios con ≥2 meses traslapeando (los cortos se excluyen).",
-        lectura or "Los episodios cortos (<2 meses) se excluyen para no contaminar el promedio.",
-        "Si el episodio 2026-27 aparece con un Δ de costo mayor que 2015-16 o 2023-24, la prima de "
-        "riesgo que estás pagando hoy está por debajo de la histórica: cubrirse cuesta menos de lo que "
-        "costará.",
-        "v4_mensual ⊕ cruce_diario_v4 + eventos propios (detectar_eventos_enso, min 5 meses)")}
+        return tabla
+    return tabla.drop(columns=["Meses_ini", "Meses_fin"]).tail(14).reset_index(drop=True)
 
 
 def fig_v4_17_hallazgos_v4(ctx: dict) -> dict | None:
@@ -4837,14 +5279,17 @@ FIGURES: dict[str, tuple] = {
     "precio":           (fig_precio_diario,         "resumen", "Precio diario del mercado"),
     "embalses":         (fig_embalses_aportes,      "resumen", "Embalses y aportes"),
     "cen":              (fig_v3_01_cen_margen,      "resumen", "CEN y margen de reserva (v3)"),
+    "capacidad":        (fig_v3_01b_capacidad_composicion,    "resumen", "Composición de la CEN por tecnología (v3)"),
     "margen_bandas":    (fig_v3_08_margen_reserva_bandas, "resumen", "Margen de reserva por bandas"),
     "v4_01":            (fig_v4_02_disponibilidad,  "resumen", "Indisponibilidad (v4)"),
     "tec_hora":         (fig_heatmap_tecnologia_hora, "generacion", "Matriz tecnología × hora"),
     "corr":             (fig_matriz_correlaciones,  "generacion", "Matriz de correlaciones"),
+    "corr_pares":       (fig_v2_04_precio_pares,    "generacion", "Precio vs térmica / embalses / aportes"),
     "perfiles":         (fig_perfiles_por_tecnologia, "generacion", "Perfiles por tecnología"),
     "solares":          (fig_10_perfiles_solares,   "generacion", "Perfiles solares"),
     "fp_tec":           (fig_v3_02_fp_tecnologia,   "generacion", "Factor de planta por tecnología"),
     "fp_plantas":       (fig_v3_03_fp_plantas,      "generacion", "Factor de planta por planta"),
+    "fp_dia":           (fig_v3_04b_heatmap_fp_diario,        "generacion", "Factor de planta diario × tecnología (v3 fig_v3_04)"),
     "zonas":            (fig_embalses_zonas,        "hidrologia", "Embalses por zona"),
     "aportes_hist":     (fig_08_aportes_historico,  "hidrologia", "Aportes vs media histórica (24 meses)"),
     "nino_oni":         (fig_enso_01_oni,           "nino", "ONI últimos 7 años (1950→ con el toggle)"),
@@ -4854,6 +5299,7 @@ FIGURES: dict[str, tuple] = {
     "nino_onda":        (fig_enso_06_ultima_onda,   "nino", "Niño1+2 vs Niño3.4 (últimos 4 años)"),
     "escasez":          (fig_v3_05_costo_vs_aportes, "costos", "Aportes vs precio"),
     "costo_dist":       (fig_v3_04_costo_distribucion, "costos", "Distribución del costo marginal"),
+    "precio_saeb":      (fig_v2_05b_precio_horario_saeb,      "costos", "Precio por hora + spread pico-valle (SAEB)"),
     "heatmap_precio":   (fig_09_heatmap_precio_hora, "costos", "Heatmap precio × hora"),
     "emisiones":        (fig_v3_06_emisiones,       "costos", "Emisiones diarias"),
     "pareto":           (fig_v3_07_ranking_plantas, "costos", "Top plantas emisoras"),
@@ -4873,10 +5319,215 @@ FIGURES: dict[str, tuple] = {
     "co2_perfil":       (fig_v3_06_perfil_horario_emisiones,   "co2en", "Perfil horario de emisiones vs solar"),
     "co2_pareto":       (fig_v3_07_top_emisores_pareto,        "co2en", "Top emisoras y curva de Pareto"),
     "co2_corr":         (fig_v3_08_correlacion_extendida,      "co2en", "Correlación extendida (emisiones × contexto)"),
-    "en_impacto":       (fig_v4_06_impacto_enso_v4,            "co2en", "Impacto ENSO: dispersión + rezagos 0-12 m"),
-    "en_eventos":       (fig_v4_15_delta_por_evento,           "co2en", "Δ% por episodio ENSO (v4 c15)"),
     "en_hallazgos":     (fig_v4_17_hallazgos_v4,               "co2en", "Hallazgos v4 en tabla legible (v4 c17)"),
 }
+
+
+# ==============================================================================
+# 1z · MAPA Celda↔Figura y COBERTURA del notebook (verificación celda por celda)
+# ==============================================================================
+#: Convención: número de celda = **índice absoluto dentro de `cells` del JSON del notebook,
+#: 0-based, contando markdown y código** (el mismo de `analysis/cells.txt` y de
+#: `python tools/verificar_celdas.py`). El `In [n]` de Jupyter no coincide: cuenta solo código.
+#: Regenerar los tres literales:  `python tools/verificar_celdas.py --literal`
+#: Comprobar coherencia (sale 1 si algo quedó sin espejo):  `python tools/verificar_celdas.py`
+COBERTURA_NB: dict[str, tuple[str, tuple[tuple[int, int], ...]]] = {
+    "figura": ("la celda construye una figura que la app muestra", ((70, 94), (110, 114), (129, 129), (131, 131), (135, 135), (137, 137), (139, 139), (141, 141), (143, 143), (145, 145), (147, 147), (149, 149), (155, 155), (157, 157), (159, 159), (161, 161), (163, 163), (167, 167), (169, 169), (171, 171), (176, 176), (178, 178), (180, 180), (182, 182), (184, 184), (186, 186), (188, 188), (190, 190), (195, 195), (197, 197), (199, 199), (201, 201), (203, 203), (205, 205), (207, 207))),   # 63 celdas
+    "cálculo portado": ("cálculo del notebook reproducido en app.py (función indicada)", ((2, 2), (4, 5), (7, 10), (12, 17), (19, 19), (21, 23), (25, 27), (30, 31), (33, 33), (35, 38), (40, 40), (43, 43), (45, 45), (48, 48), (50, 69), (95, 99), (101, 106), (109, 109), (115, 116), (121, 121), (123, 123), (125, 125), (127, 127), (133, 133), (165, 165), (209, 209))),   # 72 celdas
+    "salida en notebook": ("print/.head()/display → caption y tablas de la app", ((100, 100), (107, 108))),   # 3 celdas
+    "config/imports": ("imports y %pip → requirements.txt y cabecera de app.py", ((3, 3),)),   # 1 celdas
+    "documentación": ("markdown: secciones, portadas y notas del cuaderno", ((0, 1), (6, 6), (11, 11), (18, 18), (20, 20), (24, 24), (28, 29), (32, 32), (34, 34), (39, 39), (41, 42), (44, 44), (46, 47), (49, 49), (117, 120), (122, 122), (124, 124), (126, 126), (128, 128), (130, 130), (132, 132), (134, 134), (136, 136), (138, 138), (140, 140), (142, 142), (144, 144), (146, 146), (148, 148), (150, 154), (156, 156), (158, 158), (160, 160), (162, 162), (164, 164), (166, 166), (168, 168), (170, 170), (172, 175), (177, 177), (179, 179), (181, 181), (183, 183), (185, 185), (187, 187), (189, 189), (191, 194), (196, 196), (198, 198), (200, 200), (202, 202), (204, 204), (206, 206), (208, 208), (210, 211))),   # 73 celdas
+}
+
+CELDAS_NB: dict[str, tuple[int, int]] = {
+    'aportes_hist': (88, 90),
+    'balance': (70, 71),
+    'capacidad': (131, 131),
+    'cen': (129, 129),
+    'co2_corr': (149, 149),
+    'co2_emis': (143, 143),
+    'co2_pareto': (147, 147),
+    'co2_perfil': (145, 145),
+    'corr': (81, 83),
+    'corr_pares': (76, 80),
+    'costo_dist': (186, 186),
+    'embalses': (86, 89),
+    'emisiones': (141, 143),
+    'en_hallazgos': (207, 207),
+    'escasez': (76, 77),
+    'fp_dia': (139, 139),
+    'fp_plantas': (137, 137),
+    'fp_tec': (135, 135),
+    'heatmap_precio': (110, 111),
+    'margen_bandas': (129, 129),
+    'mat_costo': (186, 186),
+    'mat_costo_dh': (188, 188),
+    'mat_enso': (161, 161),
+    'mat_fase': (167, 205),
+    'mat_perfiles': (93, 94),
+    'mat_precio': (110, 111),
+    'mat_tec_hora': (91, 92),
+    'nino_evo': (159, 161),
+    'nino_onda': (155, 155),
+    'nino_oni': (157, 157),
+    'nino_scatter_apo': (163, 163),
+    'nino_scatter_pre': (163, 163),
+    'pareto': (147, 147),
+    'perfil': (72, 73),
+    'perfiles': (93, 94),
+    'precio': (74, 75),
+    'precio_saeb': (84, 85),
+    'solares': (112, 114),
+    'tec_hora': (91, 92),
+    'v4_01': (182, 184),
+    'v4_enso': (195, 199),
+    'v4_heat': (143, 145),
+    'v4_matriz': (180, 190),
+    'zonas': (86, 87),
+}
+
+CALC_APP_NB: dict[int, str] = {
+    2: "requirements.txt / pip install pydataxm",
+    4: "cabecera de imports de app.py",
+    5: "cabecera de imports de app.py",
+    7: "obtener_generacion → descargar_metrica",
+    8: "descargar_ventana",
+    9: "descargar_ventana",
+    10: "descargar_ventana",
+    12: "_detectar_base_dir",
+    13: "items_a_dataframe",
+    14: "preparar_dim_plantas",
+    15: "preparar_dim_plantas",
+    16: "_encontrar_catalogo_mas_reciente → buscar_cache, cargar_catalogos → buscar_cache",
+    17: "preparar_dim_plantas",
+    19: "actualizar_catalogos_maestros → preparar_dim_plantas",
+    21: "transformar_generacion → transformar_generacion, preparar_dim_plantas → preparar_dim_plantas",
+    22: "transformar_generacion",
+    23: "preparar_dim_plantas",
+    25: "verificar_y_corregir_integridad → verificar_y_corregir_integridad",
+    26: "preparar_dim_plantas",
+    27: "verificar_y_corregir_integridad",
+    30: "enriquecer_generacion",
+    31: "enriquecer_generacion",
+    33: "perfil_tecnologia_hora",
+    35: "enriquecer_generacion",
+    36: "ctx_agentes_lookup",
+    37: "ctx_agentes_lookup",
+    38: "ctx_agentes_lookup",
+    40: "enriquecer_generacion",
+    43: "enriquecer_generacion",
+    45: "enriquecer_generacion",
+    48: "preparar_dim_plantas",
+    50: "comparar_catalogos → comparar_catalogos_historicos, comparar_todos_los_catalogos → comparar_catalogos_historicos",
+    51: "cabecera de app.py",
+    52: "METRICAS_V2 / constantes de app.py",
+    53: "detectar_base_dir → _detectar_base_dir",
+    54: "clasificar_fechas → rango_fechas, _configuracion_endpoint → post_xm, descargar_metrica → descargar_metrica",
+    55: "mode_demo y MODO",
+    56: "METRICAS_V2",
+    57: "cargar_csv_mas_reciente → buscar_cache, rango_fechas_raw → rango_fechas, filtrar_raw_por_periodo → filtrar_por_periodo",
+    58: "guardar_cache",
+    59: "columnas_horarias → columnas_horarias, agregar_timestamp → agregar_timestamp, wide_to_long → wide_to_long",
+    60: "procesar_todas_las_metricas",
+    61: "validar_tablas_analiticas → validar_tablas_analiticas",
+    62: "render_datos (bloque 3)",
+    63: "_detectar_base_dir",
+    64: "preparar_dim_plantas → preparar_dim_plantas",
+    65: "render_datos (linaje)",
+    66: "render_datos (linaje)",
+    67: "sistema_hora_a_dia",
+    68: "sistema_hora_a_dia",
+    69: "to_date → agregar_timestamp",
+    95: "_localizar_script_operativo → cargar_mapa_operativo, _cargar_modulo_operativo → cargar_mapa_operativo",
+    96: "enriquecer_generacion_operativa → gen_con_ambito",
+    97: "resumir_cobertura_operativa → niveles_disponibles",
+    98: "_slug_operativo → _slug_operativo, filtrar_generacion_operativa → filtrar_ambito, graficar_resumen_areas → _fig_scope_perfil",
+    99: "graficar_heatmap_operativo → _fig_scope_perfil, graficar_perfiles_operativos → _fig_scope_perfil",
+    101: "crear_explorador_operativo → explorar_rio_zona, actualizar_ambitos → _selector_ambito, actualizar_figura → _fig_scope_perfil",
+    102: "_localizar_script_catalogo → cargar_mapa_operativo, _cargar_modulo_catalogo → cargar_mapa_operativo",
+    103: "auditar_y_exportar_cobertura → niveles_disponibles",
+    104: "enriquecer_generacion_geografica → gen_con_ambito",
+    105: "filtrar_generacion_geografica → filtrar_ambito, graficar_resumen_regiones → _fig_scope_perfil",
+    106: "graficar_heatmap_geografico → _fig_scope_perfil, graficar_perfiles_geograficos → _fig_scope_perfil",
+    109: "crear_explorador_geografico → explorar_rio_zona, actualizar_ambitos → _selector_ambito, actualizar_figura → _fig_scope_perfil",
+    115: "fig_10_perfiles_solares",
+    116: "construir_hallazgos → construir_hallazgos, agregar → construir_hallazgos",
+    121: "METRICAS_V3 / constante",
+    123: "_sondar_metrica → _sondar_metrica, ventana_efectiva → ventana_efectiva, _silenciar_descarga → sondea_metrica",
+    125: "daily_to_long_recurso → daily_to_long_recurso, wide_to_long_recurso_combustible → wide_to_long_combustible",
+    127: "_normalizar_tecnologia → normalizar_tecnologia",
+    133: "factores_planta",
+    165: "tabla_impacto_enso",
+    209: "render_datos (descargables)",
+}
+
+
+CELDAS_ETAPA: dict[str, tuple[int, int, str]] = {
+    "V1": (7, 20, "§1 Extracción y §2 catálogos: `obtener_generacion`, `cargar_catalogos`, "
+                  "`actualizar_catalogos_maestros`"),
+    "V2": (21, 119, "§3 ETL y §3.1 integridad, §4 EDA, §5 evolución, §6 cierre y anexos A/B"),
+    "V3": (120, 174, "§7 Capacidad/emisiones (fig_v3_01…11) y §8 ENSO (serie larga, ONI, fases)"),
+    "V4": (175, 212, "§10 Indisponibilidad/margen/MCOP y §11 ENSO económico (mensual, Δ% por episodio)"),
+    "OK": (210, 212, "§9/§12 cierres v3 y v4 (export de tablas → botones de descarga)"),
+}
+
+
+def celdas_texto(clave: str | None) -> str:
+    """'celda 91' o 'celdas 112-114' para la clave de figura dada ('' si no hay ancla)."""
+    if not clave or clave not in CELDAS_NB:
+        return ""
+    a, b = CELDAS_NB[clave]
+    return f"celda {a}" if a == b else f"celdas {a}-{b}"
+
+
+def celdas_de_etapa(etapa: str | None) -> str:
+    """Rango de celdas del notebook que corresponde a la etapa de carga (V1..V4/OK)."""
+    if not etapa or etapa not in CELDAS_ETAPA:
+        return ""
+    a, b, _q = CELDAS_ETAPA[etapa]
+    return f"celdas {a}-{b}"
+
+
+def version_celda(celda: int | None) -> str:
+    """Capa del notebook a la que pertenece una celda absoluta ('v1v2' / 'v3' / 'v4')."""
+    if celda is None:
+        return ""
+    if celda <= 119:
+        return "v1v2"
+    if celda <= 174:
+        return "v3"
+    return "v4"
+
+
+def sello_figura(clave: str | None) -> str:
+    """' · v3 · celda 143' para etiquetas y bitácora ('' si la figura no tiene ancla)."""
+    txt = celdas_texto(clave)
+    if not txt:
+        return ""
+    return f" · {version_celda(CELDAS_NB[clave][0])} · notebook {txt}"
+
+
+def version_de_etapa(etapa: str | None) -> str:
+    return {"V1": "v1", "V2": "v2", "V3": "v3", "V4": "v4"}.get(str(etapa), "v2")
+
+
+def tabla_cobertura_nb() -> pd.DataFrame:
+    """Expande `COBERTURA_NB` + `CALC_APP_NB` + `CELDAS_NB` en una fila por celda (las 212)."""
+    filas: dict[int, dict[str, Any]] = {}
+    for estado, (_desc, intervalos_) in COBERTURA_NB.items():
+        for a, b in intervalos_:
+            for i in range(a, b + 1):
+                filas[i] = {"celda": i, "tipo": ("markdown" if estado == "documentación" else "código"),
+                            "estado": estado, "en la app": "", "figura(s)": ""}
+    for i, dond in CALC_APP_NB.items():
+        if i in filas:
+            filas[i]["en la app"] = dond
+    for clave, (a, b) in CELDAS_NB.items():
+        for i in range(a, b + 1):
+            if i in filas and filas[i]["estado"] == "figura":
+                filas[i]["figura(s)"] = (filas[i]["figura(s)"] + ", " + clave).strip(", ")
+                filas[i]["en la app"] = f"FIGURES[{clave!r}]"
+    return pd.DataFrame([filas[i] for i in sorted(filas)])
 
 
 # ==============================================================================
@@ -4905,20 +5556,34 @@ AYUDA_CONFIG = """
 - **Métricas pesadas.** Actívalas únicamente cuando sean necesarias: `Gene_Recurso`,
   `CapEfecNeta`, `EmisionesCO2`, `ConsCombustibleMBTU`, `DispoCome` y `DemaMaxPot` traen
   miles de filas por día y ensanchan `data/raw`.
-- **Filtros.** Permiten segmentar los resultados por tecnología, agente y tipo de recurso.
-  La demanda y el precio del sistema **no** se filtran: son agregados del CNO.
+- **Sin selectores de tecnología / agente / tipo de recurso.** Se retiraron de esta barra:
+  siempre estaban en *todas* y solo generaban la falsa impresión de que las cifras estaban
+  segmentadas. El filtrado fino quedó donde tiene sentido: **⚡ Generación → Explorador de planta**
+  y **Explorador de recursos y cuencas** (nivel + ámbito). La demanda y el precio del sistema **no**
+  se filtran en ninguna parte: son agregados del CNO.
+- **🩹 Incluir días provisionales de XM** (apagado por defecto). XM cierra el día *D* en *D+1/D+2* y
+  las primeras entregas traen una fracción del día; la app lo detecta comparando el total de cada feed
+  volumétrico contra la mediana de sus propios días y **excluye** esos días de todos los agregados para
+  que el balance no se infle. Encenderlo sirve solo para inspeccionar el crudo (y aparece un recuadro
+  rojo de advertencia). La auditoría se ve en 📚 *Datos y bitácora → Auditoría de completitud*.
 
 **Qué se está cargando en cada etapa** (lo dice la tarjeta de progreso mientras corre):
 
-- **V1** · 14-19 consultas en paralelo → *API REST de XM (JSON)* y, si ya existe, el
-  *CSV local* de `data/raw`.
-- **V2** · ETL `wide→long`, unidades, 24 h por día, duplicados y NaN → *memoria (pandas)*.
-- **V3** · cruce con `dim_plantas`, resúmenes diarios y linaje → *CSV locales* de los
-  catálogos `ListadoRecursos` / `ListadoAgentes` / `ListadoRios`.
-- **V4** · ONI, fases, eventos, rezagos, CEN, emisiones y Δ ENSO → *CSV público de NOAA/CPC*
-  + semillas de `data/reference` + API de XM.
-- **Figuras** · no bajan nada: se dibujan sobre el `ctx` y quedan en caché (6 h), así que
-  cambiar de pestaña o de filtro no vuelve a consultar XM.
+Cada línea del progreso trae, entre corchetes, la **celda del notebook** que se está ejecutando
+(`[nb celdas 7-20]`), con el índice absoluto de celda en `01_ETL_exploracion_v1.json` (0-based,
+contando markdown y código; el `In [n]` de Jupyter no coincide porque solo numera las de código):
+
+- **V1** · celdas **7-20** — 14-19 consultas en paralelo → *API REST de XM (JSON)* y, si ya existe,
+  el *CSV local* de `data/raw` (`obtener_generacion`, `cargar_catalogos`, `actualizar_catalogos_maestros`).
+- **V2** · celdas **21-119** — ETL `wide→long` (c59-60), validación de tablas (c61), unidades, 24 h por
+  día, duplicados y NaN → *memoria (pandas)*; aquí entra también la auditoría de días provisionales.
+- **V3** · celdas **120-174** — cruce con `dim_plantas`, resúmenes diarios, CEN/margen, factor de planta,
+  emisiones y ENSO (c155-159) → *CSV locales* de `ListadoRecursos` / `ListadoAgentes` / `ListadoRios`.
+- **V4** · celdas **175-212** — indisponibilidad, margen, costo marginal, serie mensual ENSO-económica
+  (c195-199) e impacto por episodio (c203) → *CSV público de NOAA/CPC* + semillas de `data/reference`
+  + API de XM.
+- **Figuras** · no bajan nada: se dibujan sobre el `ctx`, quedan en caché (6 h) y su encabezado dice
+  `· v3 · notebook celda 143`, así puedes abrir el cuaderno en esa celda y comparar.
 
 No hay base de datos SQL ni bucles abiertos: solo API REST con tiempo de espera de 180 s,
 4 reintentos con pausa y caché en disco. El Niño toca casi todo lo que se pinta aquí
@@ -4926,18 +5591,21 @@ No hay base de datos SQL ni bucles abiertos: solo API REST con tiempo de espera 
 gráfico tiene una leyenda que dice qué decisión permite tomar.
 """
 
-def _cache_key(dias: int, opciones: dict[str, bool], modo: str) -> str:
-    return f"{_hoy():%Y%m%d}|{dias}|" + ",".join(f"{k}={int(v)}" for k, v in sorted(opciones.items())) + f"|{modo}"
+def _cache_key(dias: int, opciones: dict[str, bool], modo: str, incluir_provisionales: bool = False) -> str:
+    return (f"{_hoy():%Y%m%d}|{dias}|"
+            + ",".join(f"{k}={int(v)}" for k, v in sorted(opciones.items()))
+            + f"|{modo}|prov={'1' if incluir_provisionales else '0'}")
 
 
-@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=4)
-def obtener_contexto_cached(_key: str, dias: int, opciones_json: str, modo: str) -> dict[str, Any]:
+@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=6)
+def obtener_contexto_cached(_key: str, dias: int, opciones_json: str, modo: str,
+                            incluir_provisionales: bool = False) -> dict[str, Any]:
     """Wrapper con caché de Streamlit sobre `construir_contexto`.
 
     `_key` no se usa dentro: solo fuerza una entrada distinta por combinación de parámetros.
     """
     opciones = json.loads(opciones_json)
-    ctx = construir_contexto(dias, opciones, modo)
+    ctx = construir_contexto(dias, opciones, modo, incluir_provisionales=incluir_provisionales)
     # los DataFrames viajan igual; st.cache_data los serializa (pickle) para la sesión
     return ctx
 
@@ -5045,25 +5713,22 @@ def banner_el_nino(ctx: dict) -> None:
 
 
 def filtros_globales(ctx: dict) -> dict[str, Any]:
+    """Diccionario de filtros globales: **los selectores se retiraron a pedido del autor.**
+
+    Tecnología / Agente / Tipo de recurso siempre venían en "todas", así que solo generaban
+    confusión (y la falsa impresión de que las cifras estaban segmentadas). Se conserva la
+    estructura `{"tec","agente","rectype"}` vacía = sin filtro, porque `aplicar_filtros` y las
+    pestañas la consumen; el filtrado fino sigue donde sí tiene sentido: el **explorador de
+    planta** y el **explorador de ámbito operativo/geográfico**.
+    """
     f: dict[str, Any] = {"tec": [], "agente": [], "rectype": []}
-    dim = ctx["dim_plantas"]
-    if dim is None or dim.empty:
-        return f
-    c1, c2, c3 = st.columns(3)
-    tec_all = sorted(dim["Tecnologia"].dropna().unique().tolist()) if "Tecnologia" in dim else []
-    f["tec"] = c1.multiselect("Tecnología (filtra generación y emisiones)", tec_all, default=[]) or []
-    ag = ctx["catalogo_agentes"]
+    ag = ctx.get("catalogo_agentes", pd.DataFrame())
     if "Values_Code" in ag and "Values_Name" in ag:
         pares = (ag[["Values_Code", "Values_Name"]].dropna().drop_duplicates("Values_Code")
                  .astype(str))
         _AGENTES_LOOKUP.clear()
         _AGENTES_LOOKUP.update(dict(zip(pares["Values_Code"], pares["Values_Name"])))
         ag_all = sorted({f"{c} — {n[:28]}" for c, n in _AGENTES_LOOKUP.items()})
-    else:
-        ag_all = sorted(ag["Values_Name"].dropna().astype(str).unique().tolist()) if "Values_Name" in ag else []
-    f["agente"] = c2.multiselect("Agente / empresa", ag_all, default=[]) or []
-    rc_all = sorted(dim["Tipo_Recurso"].dropna().unique().tolist()) if "Tipo_Recurso" in dim else []
-    f["rectype"] = c3.multiselect("Tipo de recurso", rc_all, default=[]) or []
     return f
 
 
@@ -5122,7 +5787,8 @@ def render_figuras(ctx: dict, tab_key: str, filtros: dict[str, Any]) -> None:
         return
     for i, clave in enumerate(claves):
         fn, _tab, titulo = FIGURES[clave]
-        with st.expander(f"📊 {titulo}", expanded=(i < 3)):
+        sello = sello_figura(clave)
+        with st.expander(f"📊 {titulo}{sello}", expanded=(i < 3)):
             try:
                 res = figura_cacheada(f"{tab_key}:{clave}", fn, ctx)
             except Exception as exc:                              # noqa: BLE001
@@ -5138,6 +5804,12 @@ def render_figuras(ctx: dict, tab_key: str, filtros: dict[str, Any]) -> None:
                                 config={"displaylogo": False}, key=_clave_fig(titulo))
             if res.get("leyenda"):
                 st.caption(res["leyenda"])
+            if sello:
+                _fn = getattr(FIGURES[clave][0], "__name__", "lambda (figura compuesta)")
+                st.caption(f"▸ **{sello.lstrip(' ·').capitalize()}** del notebook. Acá se reproduce en "
+                           f"`app.py::{_fn}()`; el original (v1-v4 completo, celda por celda) está en "
+                           f"[github.com/srriverar/sin-el-nino-dashboard](https://github.com/srriverar/"
+                           f"sin-el-nino-dashboard).")
 
 
 def render_datos(ctx: dict) -> None:
@@ -5150,7 +5822,38 @@ def render_datos(ctx: dict) -> None:
     st.caption("Si una métrica aparece con 0 filas: normalmente es rezago de publicación "
                "(DemaMaxPot: 2-6 semanas; CapEfecNeta/EmisionesCO2: D-1/D-2) o que la desactivaste "
                "en la barra lateral.")
-    st.subheader("2 · Tablas analíticas (descargables)")
+    st.subheader("2 · Auditoría de completitud (días que XM aún no cierra)")
+    prov = ctx.get("dias_provisionales", pd.DataFrame())
+    if isinstance(prov, pd.DataFrame) and not prov.empty:
+        st.dataframe(prov, use_container_width=True, hide_index=True)
+        st.download_button("⬇️ Descargar día_a_día.csv (auditoría)", prov.to_csv(index=False).encode(),
+                           "dia_a_dia_auditoria.csv", "text/csv", key="dl-auditoria")
+        st.caption(f"Regla: para cada feed volumétrico el total del día se compara con la mediana de "
+                   f"sus propios días (excluyendo los 4 últimos). Bajo {UMBRAL_DIA_PRELIMINAR:.0%} de esa "
+                   f"mediana y siendo uno de los últimos días ⇒ preliminar. Umbral configurable con "
+                   f"`APP_MANUEL_UMBRAL_DIA`; feeds evaluados: {', '.join(FEEDS_SENSIBLES)}. Tratamiento "
+                   f"actual: **{'incluidos (aviso rojo activo en Resumen)' if ctx.get('incluir_provisionales') else 'excluidos de todos los agregados'}**. "
+                   f"Último día con dato cerrado: **{ctx.get('fin_efectiva', ctx['fin'])}** "
+                   f"(la ventana pedía hasta {ctx['fin']}).")
+    else:
+        st.caption(f"Sin días preliminares en esta ventana: todos los días de los feeds volumétricos "
+                   f"están dentro de {UMBRAL_DIA_PRELIMINAR:.0%} de su mediana y el dato cerrado llega "
+                   f"hasta {ctx.get('fin_efectiva', ctx['fin'])} (hoy "
+                   f"{pd.Timestamp.now():%Y-%m-%d}); el rezago de publicación de XM es de 1-2 días para "
+                   f"el mercado y de 2-6 semanas para `DemaMaxPot`.")
+    st.subheader("3 · Validación de las tablas analíticas (celda 61 del notebook)")
+    cal = ctx.get("calidad", pd.DataFrame())
+    if isinstance(cal, pd.DataFrame) and not cal.empty:
+        st.dataframe(cal, use_container_width=True, hide_index=True)
+        st.caption("Reglas del notebook, aplicadas tal cual: la columna de valor no puede ser negativa "
+                   "(ni pasar de 100 % en embalses/aportes), no debe tener nulos y el grano "
+                   "planta × fecha × hora no puede repetirse. `horas_vistas = 24` es la señal de que el "
+                   "día está cerrado; si un día aparece con menos horas, la app lo marca en la auditoría "
+                   "de completitud de arriba. **No se oculta ninguna observación**: se reportan los "
+                   "contadores y se decide con eso.")
+    else:
+        st.caption("Sin tablas que validar en este modo (no llegó datos de la API ni caché).")
+    st.subheader("4 · Tablas analíticas (descargables)")
     nombres_tablas = [
         ("resumen_diario_v2", "resumen", "Resumen diario con balance, precio, embalses, aportes y escasez"),
         ("sistema_horario_v2", "sistema", "Sistema horario (demanda + costo marginal + embalses + generación por tecnología)"),
@@ -5188,7 +5891,7 @@ def render_datos(ctx: dict) -> None:
         else:
             st.caption(f"`{nombre_archivo}.csv` — vacío en esta ventana/modo ({desc}).")
     comparar_catalogos_historicos(ctx)
-    st.subheader("3 · Rendimiento de la carga (medido, no prometido)")
+    st.subheader("5 · Rendimiento de la carga (medido, no prometido)")
     seg = ctx.get("_carga_seg")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Última carga", f"{seg:,.1f} s" if isinstance(seg, (int, float)) else "—",
@@ -5206,7 +5909,7 @@ def render_datos(ctx: dict) -> None:
 | V2 | ETL: `wide→long`, unidades, 24 h/día, duplicados, NaN | memoria (pandas sobre los CSV) | 1-2 s |
 | V3 | cruce con `dim_plantas`, resúmenes diarios, linaje | CSV locales de catálogos XM | < 1 s |
 | V4 | ONI + fases + eventos + rezagos + CEN/emisiones + v4 | CSV público de NOAA/CPC + `data/reference` + XM | 1-3 s (1 llamada a NOAA) |
-| — | 42 figuras de 9 pestañas | solo memoria (`figura_cacheada`) | 4,2 s la 1.ª vez · **0,0 s** después |
+| — | 44 figuras de 9 pestañas | solo memoria (`figura_cacheada`) | 4,2 s la 1.ª vez · **0,0 s** después |
 
 **Qué se hizo para que no se congele** (y por qué ya no verás el spinner eterno):
 
@@ -5232,10 +5935,39 @@ def render_datos(ctx: dict) -> None:
    apaga `DispoCome`/`EmisionesCO2`; cada figura y cada tabla viven en el proceso de Streamlit, y
    `max_entries=4` limita cuántas ventanas se recuerdan.
         """)
-    st.caption("Fuentes de estos números: `python tools/smoke_test.py` (pipeline + 42 figuras), "
+    st.caption("Fuentes de estos números: `python tools/smoke_test.py` (pipeline + las 44 figuras), "
                "`python tools/test_app.py` (render real con AppTest) y el banco de la capa de datos "
                "(serial vs 5/8 hilos sobre la API de XM).")
-    st.subheader("4 · Bitácora de la ejecución")
+    st.subheader("6 · Cobertura del notebook, celda por celda")
+    try:
+        cob = tabla_cobertura_nb()
+    except Exception as exc:                                      # noqa: BLE001
+        cob = pd.DataFrame()
+        st.warning(f"No se pudo armar la tabla de cobertura: `{type(exc).__name__}: {exc}`")
+    if not cob.empty:
+        tot = len(cob)
+        con_logica = int((cob["estado"].isin(["figura", "cálculo portado"])).sum())
+        st.markdown(
+            f"**{con_logica} de {tot} celdas** traen lógica ejecutada por la app "
+            f"({100 * con_logica / tot:.0f} %); las {tot - con_logica} restantes son markdown "
+            "(documentación del cuaderno), `print`/`.head()` de consola o `import`/`%pip`. "
+            f"Las {len(CELDAS_NB)} figuras de la app cubren las "
+            f"{sum(b - a + 1 for a, b in COBERTURA_NB['figura'][1])} celdas que dibujaban una figura en "
+            "el notebook, sin huérfanas.")
+        filtro = st.multiselect("Filtrar por estado", sorted(cob["estado"].unique()),
+                                default=sorted(cob["estado"].unique()), key="cob-est")
+        most = cob[cob["estado"].isin(filtro)] if filtro else cob
+        st.dataframe(most, use_container_width=True, hide_index=True, height=300)
+        st.download_button("⬇️ Descargar cobertura_celda_por_celda.csv", cob.to_csv(index=False).encode(),
+                           "cobertura_celda_por_celda.csv", "text/csv", key="dl-cobertura")
+        st.caption("Verificación reproducida con `python tools/verificar_celdas.py` (sale con código 1 si "
+                   "alguna `graficar_*` del notebook queda sin espejo o si `FIGURES` y el mapa de celdas "
+                   "divergen; hoy sale en verde). Los números de celda son el **índice absoluto dentro de "
+                   "`cells` del JSON, 0-based** — el `In [n]` que muestra Jupyter cuenta solo las celdas de "
+                   "código, así que no coincide. El código v1-v4 del notebook se lee en "
+                   "[github.com/srriverar/sin-el-nino-dashboard](https://github.com/srriverar/"
+                   "sin-el-nino-dashboard).")
+    st.subheader("7 · Bitácora de la ejecución")
     st.dataframe(historial(), use_container_width=True, hide_index=True)
     st.caption("Reflejo del `bitacora()` del notebook: pide, intenta, guarda, avisa. "
                "Si algo falta, aquí está la razón.")
@@ -5271,6 +6003,7 @@ def cabecera(ctx: dict | None = None) -> None:
                     "añade el motor El Niño con el índice Niño-3.4 (ONI) de NOAA/CPC. Fuentes: API "
                     "pública de XM (`pydataxm.pydatasimem`-compatible) + CSV de NOAA/CPC. Prototipo "
                     "académico independiente, no una herramienta oficial de XM.")
+        st.caption(NOTA_REPO)
         return
     ini, fin = ctx["ini"], ctx["fin"]
     nino = ctx.get("nino", pd.DataFrame())
@@ -5278,8 +6011,15 @@ def cabecera(ctx: dict | None = None) -> None:
     fase = ("🔴 El Niño" if estado.get("es_el_nino") else "⚪ Neutral") if estado else "— ENSO sin datos"
     col1, col2, col3, col4, col5 = st.columns([1.5, 1, 1, 1, 1])
     with col1:
+        _fin_ef = ctx.get("fin_efectiva")
+        _prov = ctx.get("dias_provisionales", pd.DataFrame())
+        _np = len(_prov) if isinstance(_prov, pd.DataFrame) else 0
+        _estado_prov = ("preliminar(es) INCLUIDOS (sesgan el balance)" if ctx.get("incluir_provisionales")
+                        else "preliminar(es) excluidos")
         st.metric("Ventana analizada", f"{ini:%d-%b-%Y} → {fin:%d-%b-%Y}",
-                  f"{ctx['dias']} días · modo {ctx['modo']}")
+                  (f"{ctx['dias']} días · modo {ctx['modo']} · cerrado hasta "
+                   f"{pd.to_datetime(str(_fin_ef)):%d-%b-%Y}"
+                   + (f" · {_np} día(s) {_estado_prov}" if _np else "")))
     with col2:
         r = ctx["resumen"]
         st.metric("Embalses (cierre)", f"{r['Embalses_Pct'].iloc[-1]:.1f} %" if "Embalses_Pct" in r and not r.empty else "—",
@@ -5300,6 +6040,9 @@ def cabecera(ctx: dict | None = None) -> None:
     with col5:
         tot = int(ctx["linaje"]["filas"].sum()) if "filas" in ctx["linaje"] else 0
         st.metric("Filas procesadas", f"{tot:,}", f"{len(ctx['linaje'])} consultas (catálogos + métricas)")
+    st.caption(NOTA_REPO + " Cada figura de este tablero cita la celda que reproduce "
+               "(`· v3 · notebook celda 143`), y la verificación completa, celda por celda, está en "
+               "📚 *Datos y bitácora → Cobertura del notebook*.")
 
 
 def bloque_hallazgos(ctx: dict) -> None:
@@ -5373,8 +6116,11 @@ def pie_credito() -> None:
     <b>Autoría y alcance.</b> La aplicación se desarrolló a partir del notebook analítico creado por
     <b>Manuel Fajardo</b> —versiones v1–v2, secciones 0–6 y anexos— y fue ampliada por el profesor
     <b>Sergio Rivera</b> en las versiones v3–v4 con nuevos indicadores y su implementación como
-    tablero interactivo. Los datos combinen información operativa pública de XM con datos climáticos
+    tablero interactivo. Los datos combinan información operativa pública de XM con datos climáticos
     de NOAA/CPC; la app es un prototipo académico independiente, no una herramienta oficial de XM.
+    <br><b>Código v1-v4:</b> el notebook de 212 celdas y esta app viven en
+    <a href="{REPO_NOTEBOOK}">{REPO_NOTEBOOK.replace('https://', '')}</a> — cada figura del tablero cita
+    la celda del notebook que reproduce (índice absoluto 0-based de <code>cells</code> en el JSON).
     </div>""", unsafe_allow_html=True)
     c1, c2 = st.columns(2)
     with c1:
@@ -5392,7 +6138,8 @@ def pie_credito() -> None:
     st.markdown(f"""<div class="nota-v5">
     <b>🗺️ Nota de versionado — lo que viene en v5.</b> Esta v1 del tablero está deliberadamente
     atada a la lógica del notebook: la ventana es <b>{VENTANA_POR_DEFECTO} días móvil terminada anteayer</b>
-    (el último mes con datos publicados por XM) y las fechas se calculan con <code>pd.Timestamp.now()</code>.
+    (el último mes con datos publicados por XM, que en la práctica queda en anteayer o antes porque XM
+    cierra el día D en D+1/D+2) y las fechas se calculan con <code>pd.Timestamp.now()</code>.
     <b>Una versión posterior permitirá pedir periodos arbitrarios</b> (cualquier <code>fecha_inicio</code> y
     <code>fecha_fin</code>, incluso históricos, con comparativa entre dos ventanas y exportación del
     informe). La capa de datos ya está preparada para eso: <code>bloques()</code> parte cualquier rango en
@@ -5417,6 +6164,10 @@ def _panel_de_carga(prog: "Progreso", activo: bool) -> None:
     rotulo = (f"⠙ **Procesando** · {seg:,.0f} s transcurridos · {ticks} eventos" if activo
               else f"✅ **Proceso terminado** en {seg:,.1f} s · {ticks} eventos")
     st.progress(min(0.995, float(frac)), text=f"{rotulo} — **{etapa}**")
+    _mapa = " · ".join(f"{k} {celdas_de_etapa(k)}" for k in ("V1", "V2", "V3", "V4") if k in ETAPAS)
+    st.caption(f"Mapa del notebook `01_ETL_exploracion_v1.json` (212 celdas, índice 0-based): {_mapa}. "
+               "El número entre corchetes de cada línea es la celda que se está ejecutando en este "
+               "instante.")
     if lineas:
         for ts, _eta, msg in reversed(lineas[-8:]):
             st.caption(f"`{ts}` · {msg}")
@@ -5427,17 +6178,18 @@ def _panel_de_carga(prog: "Progreso", activo: bool) -> None:
 
 
 def _trabajo_de_carga(clave: str, dias: int, opciones: dict[str, bool], modo: str,
-                      prog: "Progreso") -> dict[str, Any]:
+                      prog: "Progreso", incluir_provisionales: bool = False) -> dict[str, Any]:
     """Cuerpo que corre en el hilo secundario (no toca widgets: solo datos)."""
     _PROGRESO_ACTIVO[0] = prog
     try:
-        return obtener_contexto_cached(clave, dias, json.dumps(opciones), modo)
+        return obtener_contexto_cached(clave, dias, json.dumps(opciones), modo, incluir_provisionales)
     finally:
         _PROGRESO_ACTIVO[0] = None
 
 
 def cargar_contexto_con_progreso(clave: str, dias: int, opciones: dict[str, bool], modo: str,
-                                 historial_completo: bool = False) -> dict[str, Any]:
+                                 historial_completo: bool = False,
+                                 incluir_provisionales: bool = False) -> dict[str, Any]:
     """Ejecuta el pipeline sin congelar la interfaz y avisa cuando termina.
 
     - El trabajo pesado (`construir_contexto`) va a un `ThreadPoolExecutor`.
@@ -5459,7 +6211,8 @@ def cargar_contexto_con_progreso(clave: str, dias: int, opciones: dict[str, bool
         prog = Progreso()
         _PROGRESO_ACTIVO[0] = prog
         try:
-            ctx = dict(obtener_contexto_cached(clave, dias, json.dumps(opciones), modo))
+            ctx = dict(obtener_contexto_cached(clave, dias, json.dumps(opciones), modo,
+                                            incluir_provisionales))
         finally:
             _PROGRESO_ACTIVO[0] = None
         prog.cerrar()
@@ -5476,7 +6229,8 @@ def cargar_contexto_con_progreso(clave: str, dias: int, opciones: dict[str, bool
             _EJECUTOR_CARGA = _fut.ThreadPoolExecutor(max_workers=2, thread_name_prefix="carga")
         prog = Progreso()
         t0 = time.time()
-        faena = {"fut": _EJECUTOR_CARGA.submit(_trabajo_de_carga, clave, dias, opciones, modo, prog),
+        faena = {"fut": _EJECUTOR_CARGA.submit(_trabajo_de_carga, clave, dias, opciones, modo, prog,
+                                                bool(incluir_provisionales)),
                  "prog": prog, "ctx": None, "err": None, "t0": t0, "listo": False, "avisado": False,
                  "refrescos": 0}
         for k_vieja in [k for k, v in list(sesiones["_cargas"].items()) if k != clave and v["fut"].done()][:-6]:
@@ -5521,7 +6275,7 @@ def cargar_contexto_con_progreso(clave: str, dias: int, opciones: dict[str, bool
         st.toast(f"✅ Datos listos y transformados en {seg:,.1f} s", icon="✅")
         st.success(f"✅ **Procesamiento terminado en {seg:,.1f} s** ({faena['prog'].instantanea()[5]} "
                    f"hitos V1→V4). El estado *Running* ya pasó a normal: el icono que verás arriba a la "
-                   f"derecha es el de **fork/GitHub**, no el de stop. Todo lo que sigue (42 figuras de 9 "
+                   f"derecha es el de **fork/GitHub**, no el de stop. Todo lo que sigue (44 figuras de 9 "
                    f"pestañas) se dibuja con estos datos y queda en caché, así que cambiar de pestaña o de "
                    f"filtro no vuelve a bajar de XM.")
     ctx["historial_completo"] = bool(historial_completo)
@@ -5534,6 +6288,12 @@ def main() -> None:
     cabecera()
     dias, opciones, modo = sidebar_controles()
     with st.sidebar:
+        incluir_prov = st.toggle(
+            "🩹 Incluir días provisionales de XM", value=False,
+            help="XM publica el día D en D+1/D+2 y las primeras entregas traen solo una fracción del "
+                 "día (la demanda del 27-28/08/2026 llegó al 24 % de su mediana). Por defecto la app "
+                 "los detecta y los EXCLUYE de los agregados para que el balance no se infle. "
+                 "Actívelo solo para inspeccionar el crudo.")
         historial_completo = st.toggle(
             "🔭 Ejes con todo el histórico", value=False,
             help="Por defecto los gráficos recortan el eje X a la ventana evaluada (y los índices "
@@ -5546,8 +6306,8 @@ def main() -> None:
     st.markdown("🛰️ **Extracción → ETL → análisis** (las 212 celdas del notebook, en 4 etapas: "
                 "V1 datos de XM · V2 ETL · V3 cruces/KPIs · V4 ENSO y capa v4). La tarjeta de progreso "
                 "dirá en cuál vas y qué se está leyendo en cada momento.")
-    ctx = cargar_contexto_con_progreso(_cache_key(dias, opciones, modo), dias, opciones, modo,
-                                       bool(historial_completo))
+    ctx = cargar_contexto_con_progreso(_cache_key(dias, opciones, modo, bool(incluir_prov)), dias,
+                                       opciones, modo, bool(historial_completo), bool(incluir_prov))
     cabecera(ctx)
     if ctx["resumen"].empty and ctx["gen_enr"].empty:
         if not ctx["nino"].empty:
@@ -5564,6 +6324,7 @@ def main() -> None:
                      "descarga API*, (b) activar métricas pesadas, (c) ampliar días. Si está detrás de "
                      "un proxy corporativo, copie el bundle CA en `certs/upme_bundle.pem` "
                      "(se usa para TLS intermediado, no para XM).")
+    aviso_dias_parciales(ctx)
     filtros = filtros_globales(ctx)
     st.session_state["filtros"] = filtros
     tabs = st.tabs([t for t, _k in TITULOS_TABS])
@@ -5588,6 +6349,35 @@ def main() -> None:
             elif clave == "co2en":
                 render_tab_co2en(ctx, filtros)
     pie_credito()
+
+
+def aviso_dias_parciales(ctx: dict) -> None:
+    """Panel explícito de por qué la serie corta antes de hoy y qué días se excluyeron."""
+    prov = ctx.get("dias_provisionales", pd.DataFrame())
+    if not isinstance(prov, pd.DataFrame) or prov.empty:
+        return
+    fef = ctx.get("fin_efectiva") or ctx.get("fin")
+    dias_txt = " y ".join(pd.to_datetime(pd.Series(prov["Fecha"]).astype(str)).dt.strftime("%d/%m/%Y"))
+    if ctx.get("incluir_provisionales"):
+        st.error(f"🚨 **Está incluyendo días preliminares de XM** ({dias_txt}). Los agregados diarios "
+                 "(demanda, balance, precio ponderado, correlaciones y Δ por fase ENSO) quedan "
+                 "sesgados: demanda a la baja y balance a la alta. Úselo solo para inspección del "
+                 "crudo, no para leer el mercado.", icon="🚨")
+        return
+    st.warning(
+        f"⚠️ **La serie corta el {_fecha_es(fef)}, no el día de hoy ({_fecha_es(_hoy())})**. XM publica "
+        f"con rezago —el día D se cierra en D+1/D+2— y los días finales todavía llegan *preliminares*. "
+        f"Días excluidos de todos los agregados: **{dias_txt}** (la ventana pedía hasta "
+        f"{pd.to_datetime(str(ctx.get('fin'))):%d/%m/%Y}).\n\n"
+        "El detector es numérico, no una regla de calendario: el total diario de cada feed volumétrico "
+        "(`DemaReal_Sistema`, `Gene_Sistema`, `Gene_Recurso`, `DemaMaxPot_Sistema`) se compara con la "
+        f"mediana de sus propios días y el día se marca si cae bajo "
+        f"{UMBRAL_DIA_PRELIMINAR * 100:.0f} % de esa mediana. **No es una caída real de demanda**: son "
+        "horas y agentes que aún no reportan. Dejarlos dentro producía exactamente el síntoma observado: "
+        "demanda 4-5 veces menor y balance (generación − demanda) inflado ~+209 GWh, porque la "
+        "generación sí llega completa ese día. Detalle en 📚 *Datos y bitácora → Auditoría de "
+        "completitud*. Para incluirlos, active **Incluir días provisionales de XM** en la barra lateral.",
+        icon="⚠️")
 
 
 def render_tab_resumen(ctx: dict, filtros: dict) -> None:
@@ -5686,17 +6476,20 @@ def render_tab_matrices(ctx: dict, filtros: dict) -> None:
 
 
 def render_tab_co2en(ctx: dict, filtros: dict) -> None:
-    st.markdown("#### 🔥 CO₂ del despacho (v3 c13-16) y economía del ENSO (v4 c14-17)")
-    st.caption("Cuatro figuras de emisiones con las fórmulas exactas del bloque v3 y tres del bloque v4 "
-               "que cuantifica cuánto margen y cuánto precio se mueve por el ONI. Nota de numeración: "
-               "en v3 no existe una celda 17 de código —la 16 es la matriz de correlación y la 17 es el "
-               "divisor de sección—, así que el hueco se cubre con el bloque v4 (celdas 14-17), que es "
-               "la continuación directa del análisis.")
+    st.markdown("#### 🔥 CO₂ del despacho (v3) y economía del ENSO (v4)")
+    st.caption("Cuatro figuras de emisiones con las fórmulas exactas del bloque v3 (celdas 143-149 del "
+               "notebook) y las dos del bloque v4 que miden cuánto margen y cuánto precio mueve el ONI "
+               "(celdas 199 y 207). Las dos vistas que estaban aquí en desplegable —*dispersión ONI + "
+               "rezagos 0-12 m* (fig_v4_06) y *Δ% por episodio ENSO* (gráfico de la c203)— se retiraron a "
+               "pedido del autor por redundantes; el Δ% por episodio **sigue calculándose** y se ve abajo "
+               "como tabla, que es como se contrata.")
     render_figuras(ctx, "co2en", filtros)
     tabla = ctx.get("_v4_tabla_impacto")
     if isinstance(tabla, pd.DataFrame) and not tabla.empty:
-        st.markdown("###### 🧾 Tabla de impacto por evento (v4 c15), en crudo")
+        st.markdown("###### 🧾 Tabla de impacto por evento ENSO (celda 203 del notebook, Δ% vs régimen neutro)")
         st.dataframe(tabla.round(1), use_container_width=True, hide_index=True, height=260)
+        st.download_button("⬇️ Descargar impacto_por_evento_ENSO.csv", tabla.round(2).to_csv(index=False).encode(),
+                           "impacto_por_evento_ENSO.csv", "text/csv", key="dl-impacto-enso")
         st.caption("**Cómo se leyó cada Δ:** promedio mensual de la variable dentro del intervalo "
                    "[Inicio, Fin] del episodio, menos el promedio de los meses Neutral del mismo periodo "
                    "base (2015-01 → último mes cerrado de la ventana), dividido por ese promedio neutral "
@@ -5724,8 +6517,10 @@ def render_tab_generacion(ctx: dict, filtros: dict) -> None:
             st.plotly_chart(fig, use_container_width=True,
                            config={"displaylogo": False}, key=_clave_fig("mix-ventana"))
             st.caption("**📖 Mix de la ventana — qué muestra y para qué sirve**\n\n"
-                       "- **Qué muestra:** GWh por tecnología en la ventana seleccionada, con filtros "
-                       "deplanta aplicados.\n"
+                       "- **Qué muestra:** GWh por tecnología en la ventana seleccionada, con el mercado completo "
+                       "los selectores de tecnología / agente / tipo de recurso se retiraron porque "
+                       "siempre estaban en 'todas'; el filtrado fino vive en los exploradores de "
+                       "planta y de ámbito.\n"
                        "- **Decisión / conclusión:** donde está tu exposición. Si Hídrica + Térmica "
                        "suman &gt; 90 %, cualquier golpe de sequía se traslada directo al precio.\n"
                        "- **Lente El Niño:** el % de térmica es la métrica que se mueve primero "
