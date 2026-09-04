@@ -12,6 +12,7 @@ El Niño).
 | v2 | `fact_*`, `gen_enriquecida`, `sistema_h`, `resumen_diario`, balance/precio/perfiles/matrices | Manuel Fernando Fajardo Rodríguez |
 | v3 | CEN, margen de reserva, factor de planta, emisiones/intensidad, **análisis ENSO** (ONI, eventos, lag, boxplots) | Prof. Sergio Rivera, PhD |
 | v4 | Indisponibilidad, reservas, costo marginal y ENSO económico | Prof. Sergio Rivera, PhD |
+| v4.2 | Pestaña Precios Nodales | Libardo Acero Garcia, MSc, MSc, MSc |
 
 ## 1 · Estructura del proyecto
 
