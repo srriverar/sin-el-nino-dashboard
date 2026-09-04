@@ -175,6 +175,10 @@ que Streamlit Cloud pueda leerlo.
   Fellow en Masdar Institute (2014), Fulbright Visiting Scholar en la Universidad de Florida y Gambrinus
   Fellow en TU Dortmund. Autor de las celdas **v3 y v4** (Secciones 7-12): capacidad, factor de planta,
   emisiones, fenómeno El Niño/La Niña, indisponibilidad, margen y costo marginal.
+* **Libardo Acero García** —Desarrollador de la Parte de Precios Nodales (pestaña 🕸️) · Doctorando, UNAL
+Ingeniero eléctrico, docente y especialista en regulación energética en Colombia. Se desempeña como asesor de la Comisión de Regulación de Energía y Gas (CREG) y cursa el doctorado en la Universidad Nacional de Colombia (UNAL).
+Formación: Maestría en Ciencias Económicas · Maestría en Ingeniería - Ingeniería Eléctrica · Magíster en Finanzas.
+Autor del módulo de precios nodales: red y oferta calibradas con datos de XM, LMP por nodo con pérdidas y congestión, las cuatro reglas de liquidación, capa estocástica de recurso y demanda con desconexión voluntaria, almacenamiento y su EMS, coberturas (VaR-GARCH y varianza mínima) y el juego de agentes que aprende por refuerzo.
 * **v5 (previsto):** ventana arbitraria (`fecha_inicio`/`fecha_fin`), comparación entre dos periodos y
   informe exportable. La capa de datos ya está preparada (bloques ≤31 d, caché y dimensiones
   reconstruidas por periodo); solo falta cambiar el selector de días por dos `st.date_input`.
